@@ -1521,7 +1521,11 @@ export class ProviderPoolManager {
         // 获取所有已注册的提供商和号池中的提供商（包含带后缀的自定义分组，如 openai-custom-workbuddy）
         const registeredProviders = getRegisteredProviders();
         const poolTypes = Object.keys(this.providerStatus || {});
-        const allProviderTypes = Array.from(new Set([...registeredProviders, ...poolTypes]));
+        let allProviderTypes = Array.from(new Set([...registeredProviders, ...poolTypes]));
+        if (!includeUnavailable && Array.isArray(this.globalConfig?.MODEL_LIST_PROVIDERS) && this.globalConfig.MODEL_LIST_PROVIDERS.length > 0) {
+            const allowedProviders = new Set(this.globalConfig.MODEL_LIST_PROVIDERS);
+            allProviderTypes = allProviderTypes.filter(providerType => allowedProviders.has(providerType));
+        }
 
         // 构建 providerType -> 短别名 的反向映射，用于生成简短的模型 ID（如 agy/model）
         const aliasMap = (this.globalConfig?.PROVIDER_ALIASES && typeof this.globalConfig.PROVIDER_ALIASES === 'object')
@@ -1560,6 +1564,9 @@ export class ProviderPoolManager {
                         const accountAvailability = [];
                         for (const providerStatus of this.providerStatus[providerType]) {
                             if (this._isProviderCredentialPaused(providerType, providerStatus.config)) continue;
+                            if (!includeUnavailable && (providerStatus.config.isDisabled || providerStatus.config.isHealthy === false)) {
+                                continue;
+                            }
                             let tierId;
                             let accountModelIds = null;
                             let discoverySource = 'unknown';
@@ -1633,17 +1640,27 @@ export class ProviderPoolManager {
                             }
                         } else {
                             const explicitCustomModels = new Set(normalizeModelIds(customModelIds));
-                            models = models.filter(model => {
-                                // Manual registrations are list entries, not discovery results.
-                                // Keep them visible; actual routing still enforces account permissions.
-                                if (explicitCustomModels.has(model)) return true;
-                                if (isAntigravityModelListed(model, 'free-tier')) return true;
-                                return accountAvailability.some(({ tierId, modelIds }) => {
-                                    if (!tierId) return true;
-                                    if (!isAntigravityModelListed(model, tierId)) return false;
-                                    return !modelIds || modelIds.has(model);
+                            const liveDiscoveredModels = accountAvailability
+                                .filter(account => account.discoverySource === 'upstream' && account.modelIds)
+                                .flatMap(account => [...account.modelIds])
+                                .filter(model => !customAliases.has(model) && !/-disabled$/i.test(model));
+
+                            if (configuredSupportedModels.length === 0 && liveDiscoveredModels.length > 0) {
+                                models = normalizeModelIds([...liveDiscoveredModels, ...customModelIds]);
+                            } else {
+                                models = models.filter(model => {
+                                    // Manual registrations are list entries, not discovery results.
+                                    // Keep them visible; actual routing still enforces account permissions.
+                                    if (explicitCustomModels.has(model)) return true;
+                                    if (/-disabled$/i.test(model)) return false;
+                                    if (isAntigravityModelListed(model, 'free-tier')) return true;
+                                    return accountAvailability.some(({ tierId, modelIds }) => {
+                                        if (!tierId) return true;
+                                        if (!isAntigravityModelListed(model, tierId)) return false;
+                                        return !modelIds || modelIds.has(model);
+                                    });
                                 });
-                            });
+                            }
                         }
                     }
                 }

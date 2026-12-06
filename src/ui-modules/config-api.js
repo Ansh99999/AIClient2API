@@ -400,7 +400,8 @@ async function _handleUpdateConfig(req, res, currentConfig, body) {
                 // Fork multi-provider keys — persisted so an admin-UI save does not drop them.
                 MODEL_FALLBACK_ENABLED: currentConfig.MODEL_FALLBACK_ENABLED,
                 PROVIDER_ALIASES: currentConfig.PROVIDER_ALIASES,
-                AUTO_DEFAULT_PROVIDER: currentConfig.AUTO_DEFAULT_PROVIDER
+                AUTO_DEFAULT_PROVIDER: currentConfig.AUTO_DEFAULT_PROVIDER,
+                MODEL_LIST_PROVIDERS: currentConfig.MODEL_LIST_PROVIDERS
             };
 
             await atomicWriteFile(configPath, JSON.stringify(configToSave, null, 2), { encoding: 'utf-8', mode: 0o600 });

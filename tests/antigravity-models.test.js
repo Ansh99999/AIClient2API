@@ -16,6 +16,7 @@ jest.mock('../src/utils/proxy-utils.js', () => ({
 import { PROVIDER_MODELS } from '../src/providers/provider-models.js';
 import { ProviderPoolManager } from '../src/providers/provider-pool-manager.js';
 import { PROVIDER_MAPPINGS } from '../src/utils/provider-utils.js';
+import { serviceInstances } from '../src/providers/adapter.js';
 
 describe('Antigravity health-check model defaults and migration', () => {
     test('uses a catalog-supported default for Antigravity node and health-check configuration', () => {
@@ -75,6 +76,79 @@ describe('Antigravity health-check model defaults and migration', () => {
                 clearTimeout(providerPoolManager.saveTimer);
             }
             await fs.rm(tempDir, { recursive: true, force: true });
+        }
+    });
+
+    test('lists only live-returned non-disabled Antigravity models with agy/ prefix when MODEL_LIST_PROVIDERS is set', async () => {
+        const providerPools = {
+            'gemini-antigravity': [
+                { uuid: 'agy-healthy', isHealthy: true, isDisabled: false },
+                { uuid: 'agy-unhealthy', isHealthy: false, isDisabled: false }
+            ],
+            'openai-codex-oauth': [
+                { uuid: 'cdx-1', isHealthy: true, isDisabled: false }
+            ],
+            'openai-custom-workbuddy': [
+                { uuid: 'wb-1', isHealthy: true, isDisabled: false }
+            ]
+        };
+
+        const healthyAdapter = {
+            antigravityApiService: {
+                tierId: 'Antigravity Starter Quota(free)',
+                availableModelsSource: 'upstream'
+            },
+            listModels: jest.fn(async () => ({
+                models: [
+                    { name: 'models/gemini-4-hydrogen' },
+                    { name: 'models/gemini-4-hydrogen-high' },
+                    { name: 'models/gemini-4-neon-disabled' },
+                    { name: 'models/gemini-claude-opus-5-5-disabled' },
+                    { name: 'models/gemini-3-flash' }
+                ]
+            }))
+        };
+        const unhealthyAdapter = {
+            antigravityApiService: { tierId: undefined, availableModelsSource: 'unknown' },
+            listModels: jest.fn(async () => {
+                throw new Error('should not query unhealthy account');
+            })
+        };
+
+        const healthyKey = 'gemini-antigravityagy-healthy';
+        const unhealthyKey = 'gemini-antigravityagy-unhealthy';
+        serviceInstances[healthyKey] = healthyAdapter;
+        serviceInstances[unhealthyKey] = unhealthyAdapter;
+
+        const providerPoolManager = new ProviderPoolManager(providerPools, {
+            globalConfig: {
+                PROVIDER_ALIASES: {
+                    agy: 'gemini-antigravity',
+                    cdx: 'openai-codex-oauth',
+                    wb: 'openai-custom-workbuddy'
+                },
+                MODEL_LIST_PROVIDERS: ['gemini-antigravity']
+            }
+        });
+
+        try {
+            const listed = await providerPoolManager.getAllAvailableModels();
+            expect(listed.map(item => item.id)).toEqual([
+                'agy/gemini-3-flash',
+                'agy/gemini-4-hydrogen',
+                'agy/gemini-4-hydrogen-high'
+            ]);
+            expect(unhealthyAdapter.listModels).not.toHaveBeenCalled();
+
+            const fullCatalog = await providerPoolManager.getAllAvailableModels(null, { includeUnavailable: true });
+            expect(fullCatalog.some(item => item.provider === 'openai-codex-oauth')).toBe(true);
+            expect(fullCatalog.some(item => item.id === 'agy/gemini-4-neon')).toBe(true);
+        } finally {
+            delete serviceInstances[healthyKey];
+            delete serviceInstances[unhealthyKey];
+            if (providerPoolManager.saveTimer) {
+                clearTimeout(providerPoolManager.saveTimer);
+            }
         }
     });
 });

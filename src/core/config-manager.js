@@ -128,6 +128,8 @@ export async function initializeConfig(args = process.argv.slice(2), configFileP
         // unprefixed model names route to this provider. Makes multi-provider durable
         // regardless of the MODEL_PROVIDER value the UI persists.
         AUTO_DEFAULT_PROVIDER: 'gemini-antigravity',
+        // Restrict /v1/models to these provider types (empty/unset lists all pool providers).
+        MODEL_LIST_PROVIDERS: ['gemini-antigravity'],
         REQUEST_BODY_MAX_BYTES: DEFAULT_REQUEST_BODY_MAX_BYTES,
         CREDENTIAL_SWITCH_MAX_RETRIES: 5, // 坏凭证切换最大重试次数（用于认证错误后切换凭证）
         // 上游返回完全空响应（无文本/工具调用/思考）时的独立重试预算，与 CREDENTIAL_SWITCH_MAX_RETRIES 分开计数。
