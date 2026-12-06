@@ -122,6 +122,27 @@ function getManagedSupportedModels(providerType, providers = []) {
     );
 }
 
+function wantsFullModelCatalog(req) {
+    return new URL(req.url || '/', 'http://localhost').searchParams.get('includeUnavailable') === 'true';
+}
+
+async function getTierAwareAntigravityModels(providerPoolManager, includeUnavailable = false) {
+    const providerType = 'gemini-antigravity';
+    if (!providerPoolManager?.providerStatus?.[providerType]?.length ||
+        typeof providerPoolManager.getAllAvailableModels !== 'function') {
+        return null;
+    }
+
+    const availableModels = includeUnavailable
+        ? await providerPoolManager.getAllAvailableModels(null, { includeUnavailable: true })
+        : await providerPoolManager.getAllAvailableModels();
+    const entries = availableModels.filter(model => model.provider === providerType);
+    return {
+        models: normalizeModelIds(entries.map(model => model.model)),
+        modelStatus: Object.fromEntries(entries.map(model => [model.model, model.availability || 'unknown']))
+    };
+}
+
 async function persistProviderStatusToFile(currentConfig, providerPoolManager) {
     const filePath = currentConfig.PROVIDER_POOLS_FILE_PATH || 'configs/provider_pools.json';
     const providerPools = {};
@@ -304,52 +325,6 @@ export async function handleGetProviderType(req, res, currentConfig, providerPoo
 }
 
 /**
- * Read Copilot quota for one PAT-backed provider node.
- */
-export async function handleGetProviderQuota(req, res, currentConfig, providerPoolManager, providerType, providerUuid) {
-    if (providerType !== 'github-copilot') {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: { message: 'Quota lookup is not supported for this provider.' } }));
-        return true;
-    }
-
-    try {
-        const providerPools = loadProviderPools(currentConfig, providerPoolManager);
-        const providerConfig = (providerPools[providerType] || []).find(provider => provider.uuid === providerUuid);
-        if (!providerConfig) {
-            res.writeHead(404, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: { message: 'Provider node was not found.' } }));
-            return true;
-        }
-
-        const serviceConfig = {
-            ...currentConfig,
-            ...providerConfig,
-            MODEL_PROVIDER: providerType,
-            uuid: providerUuid
-        };
-        delete serviceConfig.providerPools;
-
-        const serviceAdapter = getServiceAdapter(serviceConfig);
-        if (typeof serviceAdapter.getQuota !== 'function') {
-            res.writeHead(501, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: { message: 'Quota lookup is not supported by this adapter.' } }));
-            return true;
-        }
-
-        const quota = await serviceAdapter.getQuota();
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ providerType, providerUuid, quota }));
-        return true;
-    } catch (error) {
-        logger.warn(`[UI API] Copilot quota lookup failed for provider ${providerUuid}: ${error.message}`);
-        res.writeHead(502, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: { message: 'Unable to retrieve GitHub Copilot quota.' } }));
-        return true;
-    }
-}
-
-/**
  * 获取支持的提供商类型（已注册适配器的，以及号池中已存在的自定义类型）
  */
 export async function handleGetSupportedProviders(req, res, currentConfig, providerPoolManager) {
@@ -380,6 +355,7 @@ export async function handleGetSupportedProviders(req, res, currentConfig, provi
  * 获取所有提供商的可用模型（支持动态配置组）
  */
 export async function handleGetProviderModels(req, res, currentConfig, providerPoolManager) {
+    const includeUnavailable = wantsFullModelCatalog(req);
     const registeredProviders = getRegisteredProviders();
     let providerPools = {};
 
@@ -393,9 +369,19 @@ export async function handleGetProviderModels(req, res, currentConfig, providerP
     const poolTypes = Object.keys(providerPools);
     const allTypes = [...new Set([...registeredProviders, ...poolTypes])];
     const allModels = {};
+    let antigravityModels = null;
+    try {
+        antigravityModels = await getTierAwareAntigravityModels(providerPoolManager, includeUnavailable);
+    } catch (error) {
+        logger.warn('[UI API] Failed to load tier-aware Antigravity models:', error.message);
+        antigravityModels = includeUnavailable ? null : { models: [] };
+    }
 
     allTypes.forEach(type => {
         let models = getProviderModels(type);
+        if (type === 'gemini-antigravity' && antigravityModels !== null) {
+            models = antigravityModels.models;
+        }
         if (usesManagedModelList(type)) {
             const managedModels = getManagedSupportedModels(type, providerPools[type] || []);
             if (managedModels.length > 0) {
@@ -408,7 +394,13 @@ export async function handleGetProviderModels(req, res, currentConfig, providerP
     });
 
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(allModels));
+    res.end(JSON.stringify(includeUnavailable ? {
+        models: allModels,
+        modelStatus: {
+            'gemini-antigravity': Object.fromEntries((allModels['gemini-antigravity'] || [])
+                .map(model => [model, antigravityModels?.modelStatus?.[model] || 'unknown']))
+        }
+    } : allModels));
     return true;
 }
 
@@ -416,8 +408,21 @@ export async function handleGetProviderModels(req, res, currentConfig, providerP
  * 获取特定提供商类型的可用模型
  */
 export async function handleGetProviderTypeModels(req, res, currentConfig, providerPoolManager, providerType) {
+    const includeUnavailable = wantsFullModelCatalog(req);
+    let modelStatus = {};
     let models = getProviderModels(providerType);
-    if (usesManagedModelList(providerType)) {
+    if (providerType === 'gemini-antigravity') {
+        try {
+            const antigravityModels = await getTierAwareAntigravityModels(providerPoolManager, includeUnavailable);
+            if (antigravityModels !== null) {
+                models = antigravityModels.models;
+                modelStatus = antigravityModels.modelStatus;
+            }
+        } catch (error) {
+            logger.warn('[UI API] Failed to load tier-aware Antigravity models:', error.message);
+            if (!includeUnavailable) models = [];
+        }
+    } else if (usesManagedModelList(providerType)) {
         try {
             const providerPools = loadProviderPools(currentConfig, providerPoolManager);
             const managedModels = getManagedSupportedModels(providerType, providerPools[providerType] || []);
@@ -431,7 +436,12 @@ export async function handleGetProviderTypeModels(req, res, currentConfig, provi
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
         providerType,
-        models
+        models,
+        ...(includeUnavailable ? {
+            modelStatus: providerType === 'gemini-antigravity'
+                ? Object.fromEntries(models.map(model => [model, modelStatus[model] || 'unknown']))
+                : {}
+        } : {})
     }));
     return true;
 }

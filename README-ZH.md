@@ -165,6 +165,7 @@
     </td>
   </tr>
 -->
+  <!-- AxisNow 赞助信息
   <tr>
     <td width="25%" align="center" valign="middle">
       <a href="https://www.axisnow.io/zh">
@@ -175,6 +176,19 @@
       <a href="https://www.axisnow.io/zh">AxisNow</a> 保护并加速网站与 API，兼顾中国大陆及全球的访问体验，并通过客户端 SDK，将加速与安全能力延伸至原生/移动 App — <strong>自建私有部署 CDN｜订阅式高防 CDN｜自主可控、灵活组合的 CDN 网络。</strong>
     </td>
   </tr>
+  -->
+  <!-- APIMart 赞助信息
+  <tr>
+    <td width="25%" align="center" valign="middle">
+      <a href="https://go.apimart.ai/gh-aiclient2api">
+        <img src="static/apimart.png" alt="APIMart Sponsor" width="180">
+      </a>
+    </td>
+    <td width="75%" align="left" valign="middle">
+      感谢 APIMart 赞助了本项目！APIMart 是专注 AI 图片/视频生成的低价 API 平台，GPT-Image-2 低至 $0.006/张，1 美元可出图 160+ 张。图片、视频一套异步 API 通吃，提交任务拿 ID、回调取结果，跑批万张不超时、换模型不改代码。按量付费、无月费，通过<a href="https://go.apimart.ai/gh-aiclient2api">此注册链接</a>注册即可开用。
+    </td>
+  </tr>
+  -->
   <tr>
     <td width="25%" align="center" valign="middle">
       <a href="https://www.runninghub.ai/call-api?source=github">
@@ -184,7 +198,7 @@
     <td width="75%" align="left" valign="middle">
       <strong>RUNNINGHUB API</strong> — 通过 API 访问 400+ 顶尖 AI 模型（Seedance、Kling、MiniMax、Nano Banana、Veo 等），享受极具竞争力的超低价格。<br>
       <code>高并发支持</code> <code>免费 API 测试</code> <code>端到端加密</code> · <a href="https://www.runninghub.ai/call-api?source=github"><strong>👉 免费测试 API（Test the API for Free）</strong></a><br>
-      以极具竞争力的底价获取全功能 Seedance API 接入！在线工具约 US$0.031/秒 起，最高降低 60-80% 成本！<br>
+      以极具竞争力的底价获取全功能 Seedance API 接入！在线工具Seedance2.5 720p低至 0.15元/秒，最高降低 60-80% 成本！<br>
       <small style="color: #666;">如需 RunningHub 折扣及免费试用，请联系：<a href="mailto:zhenyuedong@haima.me">zhenyuedong@haima.me</a>。</small>
     </td>
   </tr>
@@ -205,6 +219,11 @@
 
 `AIClient2API` 是一个突破客户端限制的 API 代理服务，将 Gemini、Antigravity、Codex, Grok、Kiro 等原本仅限客户端内使用的免费大模型，转换为可供任何应用调用的标准 OpenAI 兼容接口。基于 Node.js 构建，支持 OpenAI、Claude、Gemini 三大协议的智能互转，让 Cherry-Studio、NextChat、Cline 等工具能够免费大量使用 Claude Opus、Gemini Pro 等高级模型。项目采用策略模式和适配器模式的模块化架构，内置账号池管理、智能轮询、自动故障转移和健康检查机制，确保 99.9% 的服务可用性。
 
+> [!WARNING]
+> **重大安全升级：可信插件与签名密钥（破坏性变更）**
+>
+> 首次升级后，旧用户插件需要管理员重新审查并批准；Docker 用户必须持久化 `/app/.private`，仅拉取新镜像不会自动补挂载。已有密钥应在删除旧容器前迁出并备份。请先阅读 [升级迁移指南](./docs/UPGRADING_PLUGIN_TRUST.md)；自定义插件页面若直接使用未认证 `fetch('/api/...')`，还需按 [页面鉴权迁移指南](./docs/PLUGIN_PAGE_AUTH_MIGRATION.md) 修改，否则会返回 401。不要把本次变更当作无感升级。
+
 > [!NOTE]
 > **🎉 重要里程碑**
 >
@@ -215,6 +234,7 @@
 > <details>
 > <summary>点击展开查看详细版本历史</summary>
 > 
+> - **2026.11.04 (v3.6.5，破坏性安全变更)** - 用户插件改为管理员明确批准，新增本机签名密钥及 `.private/` 持久化要求；修复升级器私有状态保留。历史插件不会自动获得信任，详见 [升级指南](./docs/UPGRADING_PLUGIN_TRUST.md)。
 > - **2026.06.03** - 新增 Grok Build（Grok CLI）支持：接入 `grok-cli-oauth` 的 xAI OAuth / Responses API 调用链，支持 Grok Build 文本模型、多协议转换、内置工具（网页搜索、X 搜索、代码解释器、集合/附件搜索）以及图片/视频生成模型。
 > - **2026.05.04 (v3.0.0)** - **里程碑更新：AI 深度集成与自发现架构**。新增自动化 Skill 指南与远程 `/api/help`、`/api/example` 接口，支持 AI 代理无缝理解并操作 50+ 个全量 API 端点；实现了 CLI 与 REST API 输出结果的完全统一，增强了结构化 JSON 支持。
 > - **2026.04.29** - 全面支持 OpenAI 标准的图片生成 (`/v1/images/generations`) 与编辑 (`/v1/images/edits`) 接口。支持自动将 OpenAI 格式请求转换为各模型对应的原生生图协议，并适配号池轮询与自动重试机制，大幅提升多模态创作的稳定性。
@@ -284,6 +304,8 @@
 
 ## 📑 快速导航
 
+- [⚠️ 重大安全升级迁移](./docs/UPGRADING_PLUGIN_TRUST.md)
+- [🔌 自定义插件页面鉴权迁移](./docs/PLUGIN_PAGE_AUTH_MIGRATION.md)
 - [💡 核心优势](#-核心优势)
 - [🚀 快速启动](#-快速启动)
   - [🐳 Docker 部署](https://hub.docker.com/r/justlikemaki/aiclient-2-api)
@@ -307,7 +329,7 @@
 #### 🐳 Docker 快捷启动 (推荐)
 
 ```bash
-docker run -d -p 3000:3000 -p 8086:8086 -p 1455:1455 -p 56121:56121 -p 19876-19880:19876-19880 --restart=always -v "指定路径/configs:/app/configs" -v "指定路径/plugins:/app/src/plugins-user" --name aiclient2api justlikemaki/aiclient-2-api
+docker run -d -p 3000:3000 -p 8086:8086 -p 1455:1455 -p 56121:56121 -p 19876-19880:19876-19880 --restart=always -v "指定路径/configs:/app/configs" -v "指定路径/plugins:/app/src/plugins-user" -v "指定路径/.private:/app/.private" --name aiclient2api justlikemaki/aiclient-2-api
 ```
 
 **参数说明**：
@@ -316,6 +338,7 @@ docker run -d -p 3000:3000 -p 8086:8086 -p 1455:1455 -p 56121:56121 -p 19876-198
 - `--restart=always`：容器自动重启策略
 - `-v "指定路径/configs:/app/configs"`：挂载配置目录（请将"指定路径"替换为实际路径，如 `/home/user/aiclient2api`）
 - `-v "指定路径/plugins:/app/src/plugins-user"`：挂载用户插件目录
+- `-v "指定路径/.private:/app/.private"`：持久化本机插件签名密钥；已有容器重建前请按 [升级指南](./docs/UPGRADING_PLUGIN_TRUST.md) 迁出原密钥
 - `--name aiclient2api`：容器名称
 
 #### 🐳 Docker Compose 部署
@@ -324,7 +347,7 @@ docker run -d -p 3000:3000 -p 8086:8086 -p 1455:1455 -p 56121:56121 -p 19876-198
 
 ```bash
 cd docker
-mkdir -p configs
+mkdir -p configs plugins .private
 docker compose up -d
 ```
 
@@ -467,6 +490,8 @@ docker compose up -d
 2. **Pro会员**：Antigravity 暂时对 Pro 会员开放，需要先购买 Pro 会员。
 3. **组织账号**：组织账号需要单独授权，联系管理员获取授权。
 
+免费账号的模型展示、旧别名兼容及上游资料差异见 [Antigravity 免费账号模型策略](docs/ANTIGRAVITY_FREE_TIER_MODELS.md)。
+
 #### Kiro API 配置
 1. **环境准备**：[下载并安装 Kiro 客户端](https://kiro.dev/pricing/)
 2. **完成授权**：在客户端中登录账号，生成 `kiro-auth-token.json` 凭据文件
@@ -518,6 +543,7 @@ curl http://localhost:3000/claude-kiro-oauth/v1/chat/completions \
 2. **浏览器登录**：系统将打开 OpenAI Codex 授权页面，完成 OAuth 登录
 3. **自动保存**：授权成功后，系统会自动保存 Codex 的 OAuth 凭据文件
 4. **回调端口**：确保 OAuth 回调端口 `1455` 未被占用
+5. **图像 Helper 模型**：`gpt-image-2` / `gpt-image-2-fast` 会通过支持 `image_generation` 工具的 Codex 主模型生图。可在 `configs/config.json` 全局设置 `"CODEX_IMAGE_HELPER_MODEL": "gpt-5.6-sol"`，也可在 `configs/provider_pools.json` 的单个 Codex 节点中设置同名字段进行覆盖（节点配置优先）。该值必须是账号可用且支持 `image_generation` 的主模型，不能使用 `gpt-image-*`；留空或非字符串值会回退到 `gpt-5.6-sol`。
 
 #### Grok CLI OAuth 配置
 1. **生成授权**：在 Web UI 的“提供商池”或“配置管理”页面，点击 Grok CLI 的“生成授权”按钮

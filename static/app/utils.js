@@ -13,6 +13,13 @@ import { apiClient } from './auth.js';
  */
 function getBaseProviderConfigs() {
     return [
+        {
+            id: 'apimart',
+            name: 'APIMart',
+            icon: 'fa-images',
+            registerUrl: 'https://go.apimart.ai/gh-aiclient2api',
+            docUrl: 'https://docs.apimart.ai/'
+        },
         { 
             id: 'qiniu', 
             name: 'Qiniu Cloud AI', 
@@ -64,6 +71,12 @@ function getBaseProviderConfigs() {
             usageName: 'Codex',
             icon: 'fa-code',
             defaultPath: 'configs/codex/'
+        },
+        {
+            id: 'github-copilot',
+            name: t('dashboard.routing.nodeName.githubCopilot'),
+            usageName: 'GitHub Copilot',
+            icon: 'fab fa-github'
         },
         {
             id: 'grok-cli-oauth',
@@ -238,6 +251,7 @@ function getFieldLabel(key) {
         'ANTIGRAVITY_OAUTH_CREDS_FILE_PATH': t('modal.provider.field.oauthPath'),
         'IFLOW_OAUTH_CREDS_FILE_PATH': t('modal.provider.field.oauthPath'),
         'CODEX_OAUTH_CREDS_FILE_PATH': t('modal.provider.field.oauthPath'),
+        'CODEX_IMAGE_HELPER_MODEL': 'Codex Image Helper Model',
         'GROK_CLI_OAUTH_CREDS_FILE_PATH': t('modal.provider.field.oauthPath'),
         'GROK_COOKIE_TOKEN': t('modal.provider.field.ssoToken'),
         'GROK_CF_CLEARANCE': t('modal.provider.field.cfClearance'),
@@ -313,6 +327,20 @@ function getProviderTypeFields(providerType) {
                 label: 'OpenAI Base URL',
                 type: 'text',
                 placeholder: 'https://api.qnaigc.com/v1'
+            }
+        ],
+        'apimart': [
+            {
+                id: 'OPENAI_API_KEY',
+                label: t('modal.provider.field.apiKey'),
+                type: 'password',
+                placeholder: 'sk-...'
+            },
+            {
+                id: 'OPENAI_BASE_URL',
+                label: 'OpenAI Base URL',
+                type: 'text',
+                placeholder: 'https://api.apimart.ai/v1'
             }
         ],
         'fenno': [
@@ -481,6 +509,12 @@ function getProviderTypeFields(providerType) {
                 label: `${t('modal.provider.field.codexBaseUrl')} <span class="optional-tag">${t('config.optional')}</span>`,
                 type: 'text',
                 placeholder: 'https://api.openai.com/v1/codex'
+            },
+            {
+                id: 'CODEX_IMAGE_HELPER_MODEL',
+                label: `Codex Image Helper Model <span class="optional-tag">${t('config.optional')}</span>`,
+                type: 'text',
+                placeholder: 'gpt-5.6-sol'
             }
         ],
         'grok-cli-oauth': [

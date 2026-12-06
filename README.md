@@ -165,6 +165,7 @@
     </td>
   </tr>
 -->
+  <!-- AxisNow sponsorship
   <tr>
     <td width="25%" align="center" valign="middle">
       <a href="https://www.axisnow.io">
@@ -175,6 +176,19 @@
       <a href="https://www.axisnow.io">AxisNow</a> protects and accelerates websites and APIs while delivering an optimized access experience across mainland China and the rest of the world. Through its client SDK, AxisNow extends acceleration and security capabilities to native/mobile apps — <strong>self-hosted private CDN｜subscription-based DDoS-protected CDN｜independently controlled, flexibly composable CDN networks.</strong>
     </td>
   </tr>
+  -->
+  <!-- APIMart sponsorship
+  <tr>
+    <td width="25%" align="center" valign="middle">
+      <a href="https://go.apimart.ai/gh-aiclient2api">
+        <img src="static/apimart.png" alt="APIMart Sponsor" width="180">
+      </a>
+    </td>
+    <td width="75%" align="left" valign="middle">
+      Thanks to APIMart for sponsoring this project! APIMart is a low-cost API platform for AI image &amp; video generation — GPT-Image-2 from $0.006/image, 160+ images per dollar. One async API covers both image and video: submit a task, get an ID, fetch results via polling or callback. Batch tens of thousands of images without timeouts, switch models without changing code. Pay-as-you-go with no monthly fee — <a href="https://go.apimart.ai/gh-aiclient2api">sign up here</a> to get started.
+    </td>
+  </tr>
+  -->
   <tr>
     <td width="25%" align="center" valign="middle">
       <a href="https://www.runninghub.ai/call-api?source=github">
@@ -184,7 +198,7 @@
     <td width="75%" align="left" valign="middle">
       <strong>RUNNINGHUB API</strong> — Access 400+ leading AI models via API - Seedance, Kling, MiniMax, Nano Banana, Veo, and more - at highly competitive prices.<br>
       <code>High-Concurrency Support</code> <code>Free API Testing</code> <code>End-to-End Encryption</code> · <a href="https://www.runninghub.ai/call-api?source=github"><strong>👉 Test the API for Free</strong></a><br>
-      Get full-powered Seedance API access at rock-bottom prices! Our online tool starts at approximately US$0.031/second—cutting costs by 60-80%!<br>
+      Get full-powered Seedance API access at rock-bottom prices! Our online Seedance 2.5 720p tool starts as low as RMB 0.15/second—cutting costs by 60-80%!<br>
       <small style="color: #666;">For RunningHub discounts and free trials, contact <a href="mailto:zhenyuedong@haima.me">zhenyuedong@haima.me</a>.</small>
     </td>
   </tr>
@@ -205,6 +219,11 @@
 
 `AIClient2API` is an API proxy service that breaks through client limitations, converting free large models originally restricted to client use only (such as Gemini, Antigravity, Codex, Grok, Kiro) into standard OpenAI-compatible interfaces that can be called by any application. Built on Node.js, it supports intelligent conversion between OpenAI, Claude, and Gemini protocols, enabling tools like Cherry-Studio, NextChat, and Cline to freely use advanced models such as Claude Opus and Gemini Pro at scale. The project adopts a modular architecture based on strategy and adapter patterns, with built-in account pool management, intelligent polling, automatic failover, and health check mechanisms, ensuring 99.9% service availability.
 
+> [!WARNING]
+> **Breaking security upgrade: trusted plugins and a local signing key**
+>
+> Existing user plugins require explicit administrator reapproval on the first upgrade. Docker deployments must persist `/app/.private`; pulling an image does not add this mount. Copy and back up an existing key before deleting the old container. Read the [migration guide (Chinese)](./docs/UPGRADING_PLUGIN_TRUST.md) before upgrading. Custom plugin pages using unauthenticated `fetch('/api/...')` must also follow the [page-auth migration guide (Chinese)](./docs/PLUGIN_PAGE_AUTH_MIGRATION.md), or they will receive 401. This is not a zero-action migration.
+
 > [!NOTE]
 > **🎉 Important Milestone**
 >
@@ -215,6 +234,7 @@
 > <details>
 > <summary>Click to expand detailed version history</summary>
 > 
+> - **2026.11.04 (v3.6.5 — breaking security change)** - User plugins require explicit administrator approval and a local signing key. Persist `.private/`; the updater now preserves private state. Legacy enabled plugins are not automatically trusted. See the [migration guide (Chinese)](./docs/UPGRADING_PLUGIN_TRUST.md).
 > - **2026.06.03** - Added Grok Build (Grok CLI) support: integrated the `grok-cli-oauth` xAI OAuth / Responses API flow, covering Grok Build text models, multi-protocol conversion, built-in tools (web search, X search, code interpreter, collections/file attachments), and image/video generation models.
 > - **2026.05.04 (v3.0.0)** - **Milestone Update: Deep AI Integration & Self-Discovery Architecture**. Added automated Skill guides and remote `/api/help`, `/api/example` endpoints, enabling AI agents to seamlessly understand and operate 50+ full API endpoints; achieved full unification of CLI and REST API output results with enhanced structured JSON support.
 > - **2026.04.29** - Comprehensive support for OpenAI standard Image Generation (`/v1/images/generations`) and Image Editing (`/v1/images/edits`) interfaces. Supports automatic conversion from OpenAI format to native image generation protocols of various models, fully compatible with provider pool polling and retry mechanisms, significantly improving the stability of multimodal creation.
@@ -285,6 +305,8 @@
 
 ## 📑 Quick Navigation
 
+- [⚠️ Security Upgrade Migration (Chinese)](./docs/UPGRADING_PLUGIN_TRUST.md)
+- [🔌 Custom Plugin Page Authentication Migration (Chinese)](./docs/PLUGIN_PAGE_AUTH_MIGRATION.md)
 - [💡 Core Advantages](#-core-advantages)
 - [🚀 Quick Start](#-quick-start)
   - [🐳 Docker Deployment](https://hub.docker.com/r/justlikemaki/aiclient-2-api)
@@ -308,7 +330,7 @@ The most recommended way to use AIClient2API is to start it through an automated
 #### 🐳 Docker Quick Start (Recommended)
 
 ```bash
-docker run -d -p 3000:3000 -p 8086:8086 -p 1455:1455 -p 56121:56121 -p 19876-19880:19876-19880 --restart=always -v "your_path/configs:/app/configs" -v "your_path/plugins:/app/src/plugins-user" --name aiclient2api justlikemaki/aiclient-2-api
+docker run -d -p 3000:3000 -p 8086:8086 -p 1455:1455 -p 56121:56121 -p 19876-19880:19876-19880 --restart=always -v "your_path/configs:/app/configs" -v "your_path/plugins:/app/src/plugins-user" -v "your_path/.private:/app/.private" --name aiclient2api justlikemaki/aiclient-2-api
 ```
 
 **Parameter Description**:
@@ -317,6 +339,7 @@ docker run -d -p 3000:3000 -p 8086:8086 -p 1455:1455 -p 56121:56121 -p 19876-198
 - `--restart=always`: Container auto-restart policy
 - `-v "your_path/configs:/app/configs"`: Mount configuration directory (replace "your_path" with actual path, e.g., `/home/user/aiclient2api`)
 - `-v "your_path/plugins:/app/src/plugins-user"`: Mount user plugins directory
+- `-v "your_path/.private:/app/.private"`: Persist the plugin signing key; migrate an existing container's key before recreating it ([guide](./docs/UPGRADING_PLUGIN_TRUST.md))
 - `--name aiclient2api`: Container name
 
 #### 🐳 Docker Compose Deployment
@@ -325,7 +348,7 @@ You can also use Docker Compose for deployment. First, navigate to the `docker` 
 
 ```bash
 cd docker
-mkdir -p configs
+mkdir -p configs plugins .private
 docker compose up -d
 ```
 
@@ -468,6 +491,8 @@ In the Web UI management interface, you can complete authorization configuration
 2. **Pro Member**: Antigravity is temporarily open to Pro members, you need to purchase a Pro membership first.
 3. **Organization Account**: Organization accounts require separate authorization, contact the administrator to obtain authorization.
 
+For free-tier model listings, legacy alias compatibility, and differences from upstream documentation, see the [Antigravity free-tier model policy](docs/ANTIGRAVITY_FREE_TIER_MODELS.md).
+
 Antigravity health checks default to `gemini-3-flash`. Existing Antigravity nodes using
 `gemini-2.5-computer-use` or `gemini-2.5-computer-use-preview-10-2025` are migrated to
 that default when provider pools load; other custom checking models are preserved.
@@ -536,6 +561,7 @@ Notes:
 2. **Browser Login**: The system opens the OpenAI Codex authorization page to complete OAuth login
 3. **Auto Save**: After successful authorization, the system automatically saves the Codex OAuth credential file
 4. **Callback Port**: Ensure the OAuth callback port `1455` is not occupied
+5. **Image Helper Model**: `gpt-image-2` / `gpt-image-2-fast` generate images through a mainline Codex model that supports the `image_generation` tool. Set `"CODEX_IMAGE_HELPER_MODEL": "gpt-5.6-sol"` globally in `configs/config.json`, or set the same field on an individual Codex node in `configs/provider_pools.json` to override it (node configuration wins). The model must be available to the account and support `image_generation`; it cannot be a `gpt-image-*` model. Blank or non-string values fall back to `gpt-5.6-sol`.
 
 #### Grok CLI OAuth Configuration
 1. **Generate Authorization**: On the Web UI "Provider Pools" or "Configuration" page, click the "Generate Authorization" button for Grok CLI

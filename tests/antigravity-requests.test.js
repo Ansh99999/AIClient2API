@@ -106,8 +106,15 @@ describe('Antigravity bounded JSON requests', () => {
         service.projectId = 'existing-project';
         service.isInitialized = true;
         service.authClient.request
-            .mockResolvedValueOnce({ data: { models: { 'gemini-3-flash': {} } } })
-            .mockResolvedValueOnce({ data: { groups: [] } });
+            .mockResolvedValueOnce({
+                data: {
+                    groups: [{
+                        displayName: 'Claude and GPT models',
+                        buckets: [{ bucketId: '3p-weekly', window: 'weekly', remainingFraction: 0.75 }]
+                    }]
+                }
+            })
+            .mockResolvedValueOnce({ data: { models: { 'gemini-3-flash': {} } } });
 
         await service.getUsageLimits();
 

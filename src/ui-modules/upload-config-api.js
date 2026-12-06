@@ -7,6 +7,7 @@ import multer from 'multer';
 import { broadcastEvent } from './event-broadcast.js';
 import { scanConfigFiles } from './config-scanner.js';
 import { atomicWriteFile } from '../utils/file-lock.js';
+import { resolveUploadedConfigPath } from './config-file-policy.js';
 import {
     planRestore,
     EXCLUDED_CONFIG_DIRS,
@@ -30,8 +31,10 @@ const MAX_SNAPSHOTS = 5;
  * @param {string} dirPath - 要打包的目录
  * @param {string} zipPath - 压缩包内的相对路径
  * @param {string[]} excludeNames - 需要跳过的条目名（只在顶层生效）
+ * @param {Object} [options] - 附加选项
+ * @param {boolean} [options.enforcePolicy=false] - 是否按 config-file-policy 跳过受保护文件（如 pwd、token-store.json）
  */
-async function addDirectoryToZip(zip, dirPath, zipPath = '', excludeNames = []) {
+async function addDirectoryToZip(zip, dirPath, zipPath = '', excludeNames = [], { enforcePolicy = false } = {}) {
     const items = await fs.readdir(dirPath, { withFileTypes: true });
     for (const item of items) {
         if (!zipPath && excludeNames.includes(item.name)) continue;
@@ -40,10 +43,14 @@ async function addDirectoryToZip(zip, dirPath, zipPath = '', excludeNames = []) 
         const itemZipPath = zipPath ? path.join(zipPath, item.name) : item.name;
 
         if (item.isFile()) {
+            if (enforcePolicy) {
+                try { await resolveUploadedConfigPath(fullPath); }
+                catch (error) { if (error.status === 403) continue; throw error; }
+            }
             const content = await fs.readFile(fullPath);
             zip.addFile(itemZipPath.replace(/\\/g, '/'), content);
         } else if (item.isDirectory()) {
-            await addDirectoryToZip(zip, fullPath, itemZipPath, excludeNames);
+            await addDirectoryToZip(zip, fullPath, itemZipPath, excludeNames, { enforcePolicy });
         }
     }
 }
@@ -82,22 +89,8 @@ export async function handleGetUploadConfigs(req, res, currentConfig, providerPo
  */
 export async function handleViewConfigFile(req, res, filePath) {
     try {
-        const fullPath = path.join(process.cwd(), filePath);
-        
-        // 安全检查：确保文件路径在允许的目录内
-        const allowedDirs = ['configs'];
+        const fullPath = await resolveUploadedConfigPath(filePath);
         const relativePath = path.relative(process.cwd(), fullPath);
-        const isAllowed = allowedDirs.some(dir => relativePath.startsWith(dir + path.sep) || relativePath === dir);
-        
-        if (!isAllowed) {
-            res.writeHead(403, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({
-                error: {
-                    message: 'Access denied: can only view files in configs directory'
-                }
-            }));
-            return true;
-        }
         
         if (!existsSync(fullPath)) {
             res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -123,7 +116,7 @@ export async function handleViewConfigFile(req, res, filePath) {
         return true;
     } catch (error) {
         logger.error('[UI API] Failed to view config file:', error);
-        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.writeHead(error.status === 403 ? 403 : 500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
             error: {
                 message: 'Failed to view config file: ' + error.message
@@ -138,22 +131,8 @@ export async function handleViewConfigFile(req, res, filePath) {
  */
 export async function handleDownloadConfigFile(req, res, filePath) {
     try {
-        const fullPath = path.join(process.cwd(), filePath);
-        
-        // 安全检查：确保文件路径在允许的目录内
-        const allowedDirs = ['configs'];
+        const fullPath = await resolveUploadedConfigPath(filePath);
         const relativePath = path.relative(process.cwd(), fullPath);
-        const isAllowed = allowedDirs.some(dir => relativePath.startsWith(dir + path.sep) || relativePath === dir);
-        
-        if (!isAllowed) {
-            res.writeHead(403, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({
-                error: {
-                    message: 'Access denied: can only download files in configs directory'
-                }
-            }));
-            return true;
-        }
         
         if (!existsSync(fullPath)) {
             res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -177,7 +156,7 @@ export async function handleDownloadConfigFile(req, res, filePath) {
         return true;
     } catch (error) {
         logger.error('[UI API] Failed to download config file:', error);
-        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.writeHead(error.status === 403 ? 403 : 500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
             error: {
                 message: 'Failed to download config file: ' + error.message
@@ -192,22 +171,8 @@ export async function handleDownloadConfigFile(req, res, filePath) {
  */
 export async function handleDeleteConfigFile(req, res, filePath) {
     try {
-        const fullPath = path.join(process.cwd(), filePath);
-        
-        // 安全检查：确保文件路径在允许的目录内
-        const allowedDirs = ['configs'];
+        const fullPath = await resolveUploadedConfigPath(filePath);
         const relativePath = path.relative(process.cwd(), fullPath);
-        const isAllowed = allowedDirs.some(dir => relativePath.startsWith(dir + path.sep) || relativePath === dir);
-        
-        if (!isAllowed) {
-            res.writeHead(403, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({
-                error: {
-                    message: 'Access denied: can only delete files in configs directory'
-                }
-            }));
-            return true;
-        }
         
         if (!existsSync(fullPath)) {
             res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -238,7 +203,7 @@ export async function handleDeleteConfigFile(req, res, filePath) {
         return true;
     } catch (error) {
         logger.error('[UI API] Failed to delete config file:', error);
-        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.writeHead(error.status === 403 ? 403 : 500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
             error: {
                 message: 'Failed to delete config file: ' + error.message
@@ -261,10 +226,9 @@ export async function handleDownloadAllConfigs(req, res) {
         }
 
         const zip = new AdmZip();
-
         // 跳过 temp（上传暂存）和 .backups（导入前的自动快照），
-        // 否则备份包会一层套一层地把历史快照全带上
-        await addDirectoryToZip(zip, configsPath, '', EXCLUDED_CONFIG_DIRS);
+        // 并遵循 config-file-policy 排除 pwd / token-store.json 等敏感管理文件
+        await addDirectoryToZip(zip, configsPath, '', EXCLUDED_CONFIG_DIRS, { enforcePolicy: true });
         
         const zipBuffer = zip.toBuffer();
         const filename = `configs_backup_${new Date().toISOString().replace(/[:.]/g, '-')}.zip`;
@@ -405,22 +369,8 @@ export async function handleDeleteUnboundConfigs(req, res, currentConfig, provid
  */
 export async function handleForceExpireConfig(req, res, filePath, currentConfig, providerPoolManager) {
     try {
-        const fullPath = path.join(process.cwd(), filePath);
-        
-        // 安全检查：确保文件路径在允许的目录内
-        const allowedDirs = ['configs'];
+        const fullPath = await resolveUploadedConfigPath(filePath);
         const relativePath = path.relative(process.cwd(), fullPath);
-        const isAllowed = allowedDirs.some(dir => relativePath.startsWith(dir + path.sep) || relativePath === dir);
-        
-        if (!isAllowed) {
-            res.writeHead(403, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({
-                error: {
-                    message: 'Access denied: can only access files in configs directory'
-                }
-            }));
-            return true;
-        }
         
         if (!existsSync(fullPath)) {
             res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -468,7 +418,7 @@ export async function handleForceExpireConfig(req, res, filePath, currentConfig,
         return true;
     } catch (error) {
         logger.error('[UI API] Failed to force refresh config:', error);
-        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.writeHead(error.status === 403 ? 403 : 500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
             error: {
                 message: 'Failed to force refresh config: ' + error.message

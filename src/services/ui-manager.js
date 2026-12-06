@@ -83,22 +83,7 @@ export async function handleUIApiRequests(method, pathParam, req, res, currentCo
     
     // Handle UI management API requests (需要token验证)
     if (isUIApiPath(pathParam)) {
-        // 检查token验证
-        const isAuth = await auth.checkAuth(req);
-        if (!isAuth) {
-            res.writeHead(401, {
-                'Content-Type': 'application/json',
-                'Access-Control-Allow-Origin': '*',
-                'Access-Control-Allow-Headers': 'Content-Type, Authorization'
-            });
-            res.end(JSON.stringify({
-                error: {
-                    message: 'Unauthorized access, please login first',
-                    code: 'UNAUTHORIZED'
-                }
-            }));
-            return true;
-        }
+        if (!await auth.requireManagementAuth(req, res)) return true;
     }
 
     // 文件上传API
@@ -156,13 +141,6 @@ export async function handleUIApiRequests(method, pathParam, req, res, currentCo
     if (method === 'GET' && providerTypeMatch) {
         const providerType = decodeURIComponent(providerTypeMatch[1]);
         return await providerApi.handleGetProviderType(req, res, currentConfig, providerPoolManager, providerType);
-    }
-
-    const providerQuotaMatch = pathParam.match(/^\/api\/providers\/([^\/]+)\/([^\/]+)\/quota$/);
-    if (method === 'GET' && providerQuotaMatch) {
-        const providerType = decodeURIComponent(providerQuotaMatch[1]);
-        const providerUuid = decodeURIComponent(providerQuotaMatch[2]);
-        return await providerApi.handleGetProviderQuota(req, res, currentConfig, providerPoolManager, providerType, providerUuid);
     }
 
     // Get available models for all providers or specific provider type

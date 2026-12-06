@@ -7,12 +7,16 @@ import { convertData } from '../convert/convert.js';
 
 import {
     getConfiguredSupportedModels,
+    getCustomModelActualProvider,
+    customModelMatchesProvider,
     getCustomModelListProvider,
     getProviderModels,
     normalizeModelIds
 } from './provider-models.js';
 import { broadcastEvent } from '../ui-modules/event-broadcast.js';
 import { ENDPOINT_TYPE } from '../utils/common.js';
+import { quotaFamilyForModel } from './gemini/antigravity-quota-family.js';
+import { isAntigravityCredentialPaused } from './gemini/antigravity-credential-guard.js';
 
 const OBSOLETE_ANTIGRAVITY_HEALTH_CHECK_MODELS = new Set([
     'gemini-2.5-computer-use',
@@ -57,17 +61,18 @@ export class ProviderPoolManager {
         'gemini-antigravity': 'gemini-3-flash',
         'claude-custom': 'claude-sonnet-4-5',
         'claude-kiro-oauth': 'claude-sonnet-4-5',
-        'openai-custom': 'gpt-5.5',
-        'atlascloud': 'gpt-5.5',
-        'qiniu': 'gpt-5.5',
-        'fenno': 'gpt-5.5',
+        'openai-custom': 'gpt-5.6-luna',
+        'atlascloud': 'gpt-5.6-luna',
+        'qiniu': 'gpt-5.6-luna',
+        'apimart': 'gpt-5',
+        'fenno': 'gpt-5.6-luna',
         'openai-qwen-oauth': 'qwen3-coder-plus',
         'openai-iflow': 'qwen3-max',
         'openai-codex-oauth': 'gpt-5',
-        'openaiResponses-custom': 'gpt-5.5',
+        'openaiResponses-custom': 'gpt-5.6-luna',
         'grok-web': 'grok-4.3',
         'grok-cli-oauth': 'grok-4.3',
-        'forward-api': 'gpt-5.5',
+        'forward-api': 'gpt-5.6-luna',
         'github-copilot': 'gpt-4.1'
     };
 
@@ -220,7 +225,8 @@ export class ProviderPoolManager {
             
             // 挑选当前提供商下需要预热的节点
             const candidates = pool
-                .filter(p => p.config.isHealthy && !p.config.isDisabled && !this.refreshingUuids.has(p.uuid))
+                .filter(p => p.config.isHealthy && !p.config.isDisabled && !this.refreshingUuids.has(p.uuid) &&
+                    !this._isProviderCredentialPaused(providerType, p.config))
                 .sort((a, b) => {
                     // 优先级 A: 明确标记需要刷新的
                     if (a.config.needsRefresh && !b.config.needsRefresh) return -1;
@@ -472,6 +478,7 @@ export class ProviderPoolManager {
      */
     async _refreshNodeToken(providerType, providerStatus, force = false) {
         const config = providerStatus.config;
+        if (this._isProviderCredentialPaused(providerType, config)) return;
         
         // 检查刷新次数是否已达上限（最大5次）
         const currentRefreshCount = config.refreshCount || 0;
@@ -538,6 +545,7 @@ export class ProviderPoolManager {
             }
 
         } catch (error) {
+            if (error.stopCredentialRetry) return;
             this._log('error', `Token refresh failed for node ${this._getDisplayName(config)}: ${error.message}`);
             
             // 记录错误信息
@@ -654,7 +662,15 @@ export class ProviderPoolManager {
      * 获取指定类型的健康节点数量
      */
     getHealthyCount(providerType) {
-        return (this.providerStatus[providerType] || []).filter(p => p.config.isHealthy && !p.config.isDisabled).length;
+        return this.getProviderStats(providerType).healthy;
+    }
+
+    _isProviderCredentialPaused(providerType, config) {
+        if (providerType !== MODEL_PROVIDER.ANTIGRAVITY && !providerType?.startsWith(`${MODEL_PROVIDER.ANTIGRAVITY}-`)) return false;
+        const path = Object.hasOwn(config, 'ANTIGRAVITY_OAUTH_CREDS_FILE_PATH')
+            ? config.ANTIGRAVITY_OAUTH_CREDS_FILE_PATH
+            : this.globalConfig.ANTIGRAVITY_OAUTH_CREDS_FILE_PATH;
+        return isAntigravityCredentialPaused(path);
     }
 
     /**
@@ -890,6 +906,8 @@ export class ProviderPoolManager {
                     providerConfig.lastErrorMessage = providerConfig.lastErrorMessage || null;
                     providerConfig.customName = providerConfig.customName || null;
 
+                    this._migrateLegacyAntigravityQuotaCooldown(providerType, providerConfig);
+
                     this.providerStatus[providerType].push({
                         config: providerConfig,
                         uuid: providerConfig.uuid, // Still keep uuid at the top level for easy access
@@ -1059,9 +1077,19 @@ export class ProviderPoolManager {
         // 提前计算池中最小序列号，避免在排序算法中重复 O(N) 计算
         const minSeq = Math.min(...availableProviders.map(p => p.config._lastSelectionSeq || 0));
 
+        const excludedUuids = new Set(Array.isArray(options.excludeUuids) ? options.excludeUuids : []);
         let availableAndHealthyProviders = availableProviders.filter(p =>
-            p.config.isHealthy && !p.config.isDisabled && !p.config.needsRefresh
+            p.config.isHealthy && !p.config.isDisabled && !p.config.needsRefresh && !excludedUuids.has(p.config.uuid) &&
+            !this._isProviderCredentialPaused(providerType, p.config)
         );
+
+        // Antigravity has independent quota books for Gemini and third-party (Claude/GPT)
+        // models. A Gemini quota exhaustion must not hide the account from Claude requests.
+        if (providerType === MODEL_PROVIDER.ANTIGRAVITY && requestedModel) {
+            availableAndHealthyProviders = availableAndHealthyProviders.filter(provider =>
+                !this._isAntigravityQuotaFamilyExhausted(provider.config, requestedModel, now)
+            );
+        }
 
         // 如果指定了模型，则排除不支持该模型的提供商
         if (requestedModel) {
@@ -1114,6 +1142,8 @@ export class ProviderPoolManager {
             this._log('debug', `Filtered ${modelFilteredProviders.length} providers supporting model: ${requestedModel}`);
         }
 
+        // Tier discovery above can quarantine a credential while selection is in progress.
+        availableAndHealthyProviders = availableAndHealthyProviders.filter(p => !this._isProviderCredentialPaused(providerType, p.config));
         if (availableAndHealthyProviders.length === 0) {
             this._log('warn', `No available and healthy providers for type: ${providerType}`);
             return null;
@@ -1449,7 +1479,7 @@ export class ProviderPoolManager {
         if (providers.length === 0) {
             return true;
         }
-        return providers.every(p => !p.config.isHealthy || p.config.isDisabled);
+        return providers.every(p => !p.config.isHealthy || p.config.isDisabled || this._isProviderCredentialPaused(providerType, p.config));
     }
 
     /**
@@ -1469,7 +1499,7 @@ export class ProviderPoolManager {
         for (const p of providers) {
             if (p.config.isDisabled) {
                 stats.disabled++;
-            } else if (p.config.isHealthy) {
+            } else if (p.config.isHealthy && !this._isProviderCredentialPaused(providerType, p.config)) {
                 stats.healthy++;
             } else {
                 stats.unhealthy++;
@@ -1482,9 +1512,10 @@ export class ProviderPoolManager {
     /**
      * Gets all available models across all provider pools, with optional format conversion.
      * @param {string} [endpointType] - Optional endpoint type for format conversion (OPENAI_MODEL_LIST or GEMINI_MODEL_LIST).
+     * @param {{ includeUnavailable?: boolean }} options Include the full UI catalog with discovery status.
      * @returns {Promise<Object|Array>} Formatted model list or raw array of model objects.
      */
-    async getAllAvailableModels(endpointType = null) {
+    async getAllAvailableModels(endpointType = null, { includeUnavailable = false } = {}) {
         const allModels = [];
         
         // 获取所有已注册的提供商和号池中的提供商（包含带后缀的自定义分组，如 openai-custom-workbuddy）
@@ -1506,6 +1537,7 @@ export class ProviderPoolManager {
             if (this.providerStatus[providerType]) {
                 const customAliases = getCustomModelAliasesForProvider(this.globalConfig, providerType);
                 const customModelIds = getCustomModelIdsForProvider(this.globalConfig, providerType);
+                const modelAvailability = new Map();
                 const configuredSupportedModels = normalizeModelIds(
                     this.providerStatus[providerType].flatMap(providerStatus =>
                         getConfiguredSupportedModels(providerType, providerStatus.config)
@@ -1519,13 +1551,18 @@ export class ProviderPoolManager {
                     ]);
 
                 if (providerType === MODEL_PROVIDER.ANTIGRAVITY && this.providerStatus[providerType].length > 0) {
-                    const { isAntigravityModelRetired } = await import('./gemini/antigravity-core.js');
-                    const currentTime = Date.now();
-                    if (models.some(model => isAntigravityModelRetired(model, currentTime, 'free-tier'))) {
+                    const {
+                        isAntigravityModelListed,
+                        isAntigravityModelRetired,
+                        resolveAntigravityUpstreamModel
+                    } = await import('./gemini/antigravity-core.js');
+                    if (includeUnavailable || models.some(model => !isAntigravityModelListed(model, 'free-tier'))) {
                         const accountAvailability = [];
                         for (const providerStatus of this.providerStatus[providerType]) {
+                            if (this._isProviderCredentialPaused(providerType, providerStatus.config)) continue;
                             let tierId;
                             let accountModelIds = null;
+                            let discoverySource = 'unknown';
                             try {
                                 const tempConfig = {
                                     ...this.globalConfig,
@@ -1541,6 +1578,7 @@ export class ProviderPoolManager {
                                             accountModelIds = new Set(nativeModelList.models
                                                 .map(model => model.name?.replace(/^models\//, ''))
                                                 .filter(Boolean));
+                                            discoverySource = serviceAdapter.antigravityApiService?.availableModelsSource || 'upstream';
                                         }
                                     } catch (err) {
                                         this._log('debug', `Failed to load Antigravity account tier for ${providerStatus.uuid}: ${err.message}`);
@@ -1550,17 +1588,63 @@ export class ProviderPoolManager {
                             } catch (err) {
                                 this._log('debug', `Failed to inspect Antigravity account tier for ${providerStatus.uuid}: ${err.message}`);
                             }
-                            accountAvailability.push({ tierId, modelIds: accountModelIds });
+                            if (this._isProviderCredentialPaused(providerType, providerStatus.config)) continue;
+                            accountAvailability.push({
+                                tierId,
+                                modelIds: accountModelIds,
+                                upstreamModelIds: accountModelIds
+                                    ? new Set([...accountModelIds].map(resolveAntigravityUpstreamModel))
+                                    : null,
+                                discoverySource
+                            });
                         }
 
-                        models = models.filter(model => {
-                            if (!isAntigravityModelRetired(model, currentTime, 'free-tier')) return true;
-                            return accountAvailability.some(({ tierId, modelIds }) => {
-                                if (!tierId) return true;
-                                if (isAntigravityModelRetired(model, currentTime, tierId)) return false;
-                                return !modelIds || modelIds.has(model);
+                        // 若未显式限制 supportedModels，将上游实际发现的模型也并入目录，避免本地列表滞后
+                        if (configuredSupportedModels.length === 0) {
+                            const discoveredUpstreamModels = accountAvailability
+                                .filter(account => account.discoverySource === 'upstream' && account.modelIds)
+                                .flatMap(account => [...account.modelIds])
+                                .filter(model => !customAliases.has(model));
+                            if (discoveredUpstreamModels.length > 0) {
+                                models = normalizeModelIds([...models, ...discoveredUpstreamModels]);
+                            }
+                        }
+
+                        if (includeUnavailable) {
+                            const customModels = (Array.isArray(this.globalConfig.customModels) ? this.globalConfig.customModels : [])
+                                .filter(model => customModelMatchesProvider(model, providerType));
+                            for (const model of models) {
+                                const customModel = customModels.find(config => config.id?.trim() === model);
+                                const actualProvider = getCustomModelActualProvider(customModel) || providerType;
+                                if (actualProvider !== providerType) {
+                                    modelAvailability.set(model, 'unknown');
+                                    continue;
+                                }
+                                const actualModel = customModel?.actualModel || model;
+                                const upstreamModel = resolveAntigravityUpstreamModel(actualModel);
+                                const eligibleAccounts = accountAvailability.filter(account =>
+                                    !isAntigravityModelRetired(actualModel, Date.now(), account.tierId));
+                                const status = eligibleAccounts.length === 0 ? 'tier_restricted'
+                                    : eligibleAccounts.some(account => account.discoverySource === 'upstream' &&
+                                        account.upstreamModelIds?.has(upstreamModel)) ? 'returned'
+                                    : eligibleAccounts.some(account => account.discoverySource !== 'upstream') ? 'unknown'
+                                    : 'not_returned';
+                                modelAvailability.set(model, status);
+                            }
+                        } else {
+                            const explicitCustomModels = new Set(normalizeModelIds(customModelIds));
+                            models = models.filter(model => {
+                                // Manual registrations are list entries, not discovery results.
+                                // Keep them visible; actual routing still enforces account permissions.
+                                if (explicitCustomModels.has(model)) return true;
+                                if (isAntigravityModelListed(model, 'free-tier')) return true;
+                                return accountAvailability.some(({ tierId, modelIds }) => {
+                                    if (!tierId) return true;
+                                    if (!isAntigravityModelListed(model, tierId)) return false;
+                                    return !modelIds || modelIds.has(model);
+                                });
                             });
-                        });
+                        }
                     }
                 }
 
@@ -1614,7 +1698,10 @@ export class ProviderPoolManager {
                     allModels.push({
                         id,
                         provider: providerType,
-                        model: model
+                        model: model,
+                        ...(includeUnavailable && providerType === MODEL_PROVIDER.ANTIGRAVITY
+                            ? { availability: modelAvailability.get(model) || 'unknown' }
+                            : {})
                     });
                 }
             }
@@ -1797,6 +1884,79 @@ export class ProviderPoolManager {
     }
 
     /**
+     * Returns true when the requested Antigravity quota family is still cooling down.
+     * Gemini and third-party (Claude/GPT) quota books are independent.
+     * @private
+     */
+    _isAntigravityQuotaFamilyExhausted(providerConfig, model, now = Date.now()) {
+        const exhaustedByFamily = providerConfig?.quotaExhaustionByFamily;
+        if (!exhaustedByFamily || typeof exhaustedByFamily !== 'object') return false;
+        const recoveryAt = Date.parse(exhaustedByFamily[quotaFamilyForModel(model)] || '');
+        return Number.isFinite(recoveryAt) && recoveryAt > now;
+    }
+
+    /**
+     * Older versions quarantined the whole Antigravity account when one quota family
+     * was exhausted. Convert that persisted legacy state to the family-scoped model.
+     * The next real 429 will quarantine only the exhausted family.
+     * @private
+     */
+    _migrateLegacyAntigravityQuotaCooldown(providerType, config) {
+        if (providerType !== MODEL_PROVIDER.ANTIGRAVITY || !config || config.isHealthy ||
+            !config.scheduledRecoveryTime || config.quotaExhaustionByFamily ||
+            !/quota|RESOURCE_EXHAUSTED/i.test(String(config.lastErrorMessage || ''))) {
+            return false;
+        }
+
+        this._log('info', `Migrating legacy Antigravity account-wide quota cooldown for ${this._getDisplayName(config)} to family-scoped quota tracking`);
+        config.isHealthy = true;
+        config.errorCount = 0;
+        config.lastErrorTime = null;
+        config.lastErrorMessage = null;
+        config.scheduledRecoveryTime = null;
+        return true;
+    }
+
+    /**
+     * Records quota exhaustion for one Antigravity model family without marking the
+     * whole account unhealthy. The account stays usable for the other family.
+     * @param {string} providerType - The provider type.
+     * @param {object} providerConfig - The provider config containing the uuid.
+     * @param {object} options - Model or family plus recovery time and optional message.
+     * @returns {boolean} True when the family cooldown was recorded.
+     */
+    markAntigravityQuotaExhausted(providerType, providerConfig, options = {}) {
+        if (!providerConfig?.uuid) {
+            this._log('error', 'Invalid providerConfig in markAntigravityQuotaExhausted');
+            return false;
+        }
+
+        const recoveryDate = options.recoveryTime instanceof Date
+            ? options.recoveryTime
+            : new Date(options.recoveryTime);
+        if (Number.isNaN(recoveryDate.getTime())) return false;
+
+        const provider = this._findProvider(providerType, providerConfig.uuid);
+        if (!provider) return false;
+
+        const family = options.family || quotaFamilyForModel(options.model);
+        const exhaustedByFamily = provider.config.quotaExhaustionByFamily &&
+            typeof provider.config.quotaExhaustionByFamily === 'object'
+            ? { ...provider.config.quotaExhaustionByFamily }
+            : {};
+        exhaustedByFamily[family] = recoveryDate.toISOString();
+        provider.config.quotaExhaustionByFamily = exhaustedByFamily;
+        provider.config.lastErrorTime = new Date().toISOString();
+        if (options.errorMessage) {
+            provider.config.lastErrorMessage = options.errorMessage;
+        }
+
+        this._log('warn', `Marked ${this._getDisplayName(provider.config)} (${providerType}) ${family} quota exhausted until ${recoveryDate.toISOString()}; other quota families remain available.`);
+        this._debouncedSave(providerType);
+        return true;
+    }
+
+    /**
      * Marks a provider as unhealthy with a scheduled recovery time.
      * Used for quota exhaustion errors (402) where the quota will reset at a specific time.
      * @param {string} providerType - The type of the provider.
@@ -1859,6 +2019,7 @@ export class ProviderPoolManager {
             provider.config.lastRefreshTime = Date.now(); // 标记为健康时也视为刚刷新完成
             provider.config.lastErrorTime = null;
             provider.config.lastErrorMessage = null;
+            provider.config.scheduledRecoveryTime = null;
             provider.config._lastSelectionSeq = 0;
             
             // 更新健康检测信息
@@ -1903,12 +2064,29 @@ export class ProviderPoolManager {
             provider.config.needsRefresh = false;
             provider.config.refreshCount = 0;
             provider.config.lastRefreshTime = Date.now(); // 显式重置时也更新刷新时间
-            // 更新为可用
             provider.config.lastHealthCheckTime = new Date().toISOString();
-            // 标记为健康，以便立即投入使用
-            this._log('info', `Reset refresh status and marked healthy for provider ${this._getDisplayName(provider.config)} (${providerType})`);
-
+            // 额度冷却未到期时，刷新只代表凭据还能用，不代表配额已经恢复。
+            // 提前标健康会让同一账号立刻被重新选中，继续空转。
+            const recoveryAt = provider.config.scheduledRecoveryTime ? new Date(provider.config.scheduledRecoveryTime) : null;
+            if (recoveryAt && !Number.isNaN(recoveryAt.getTime()) && recoveryAt.getTime() > Date.now()) {
+                this._log('info', `Reset refresh status for provider ${this._getDisplayName(provider.config)} (${providerType}); quota recovery still scheduled at ${recoveryAt.toISOString()}`);
+                this._debouncedSave(providerType);
+                return;
+            }
+            // 刷新成功意味着凭据已恢复可用。旧实现只写“marked healthy”日志却没改
+            // isHealthy，代理短断后的刷新成功节点会永久停留在不健康池、所有请求被入口拒绝。
+            // 不走 markProviderHealthy：那条路径会把 usageCount 加一，刷新并不是一次真实请求。
+            const wasHealthy = provider.config.isHealthy;
+            provider.config.isHealthy = true;
+            provider.config.errorCount = 0;
+            provider.config.lastErrorTime = null;
+            provider.config.lastErrorMessage = null;
+            provider.config.scheduledRecoveryTime = null;
+            if (!wasHealthy) {
+                this._logHealthStatusChange(providerType, provider.config, 'unhealthy', 'healthy', null);
+            }
             this._debouncedSave(providerType);
+            this._log('info', `Reset refresh status and marked healthy for provider ${this._getDisplayName(provider.config)} (${providerType})`);
         }
     }
 
@@ -2074,6 +2252,13 @@ export class ProviderPoolManager {
             for (const providerStatus of providers) {
                 const config = providerStatus.config;
                 
+                // 兼容旧版本：Antigravity 旧逻辑会因单一配额组耗尽把整个账号
+                // 标记为不健康。现在改为按家族冷却，因此把这种遗留的全局配额
+                // 冷却迁移为健康状态；下一次真实 429 会只冷却对应家族。
+                if (this._migrateLegacyAntigravityQuotaCooldown(type, config)) {
+                    this._debouncedSave(type);
+                }
+
                 // 检查是否有 scheduledRecoveryTime 且已到恢复时间
                 if (config.scheduledRecoveryTime && !config.isHealthy) {
                     const recoveryTime = new Date(config.scheduledRecoveryTime);
@@ -2088,6 +2273,26 @@ export class ProviderPoolManager {
                         config.scheduledRecoveryTime = null; // 清除恢复时间
                         
                         // 保存更改
+                        this._debouncedSave(type);
+                    }
+                }
+
+                // 清理已到期的 Antigravity 分家族配额冷却
+                if (config.quotaExhaustionByFamily && typeof config.quotaExhaustionByFamily === 'object') {
+                    let changed = false;
+                    for (const [family, recoveryAt] of Object.entries(config.quotaExhaustionByFamily)) {
+                        const recoveryTime = Date.parse(recoveryAt);
+                        if (!Number.isFinite(recoveryTime) || now.getTime() >= recoveryTime) {
+                            delete config.quotaExhaustionByFamily[family];
+                            changed = true;
+                        }
+                    }
+                    if (Object.keys(config.quotaExhaustionByFamily).length === 0) {
+                        config.quotaExhaustionByFamily = null;
+                        changed = true;
+                    }
+                    if (changed) {
+                        this._log('info', `Cleared expired Antigravity quota cooldowns for ${this._getDisplayName(config)} (${type})`);
                         this._debouncedSave(type);
                     }
                 }
@@ -2128,6 +2333,7 @@ export class ProviderPoolManager {
             
             for (const providerStatus of this.providerStatus[providerType]) {
                 const providerConfig = providerStatus.config;
+                if (this._isProviderCredentialPaused(providerType, providerConfig)) continue;
 
                 // 如果提供商有 scheduledRecoveryTime 且未到恢复时间，跳过健康检查
                 if (providerConfig.scheduledRecoveryTime && !providerConfig.isHealthy) {
@@ -2180,6 +2386,7 @@ export class ProviderPoolManager {
                     }
 
                 } catch (error) {
+                    if (error.stopCredentialRetry) continue;
                     this._log('error', `Health check for ${this._getDisplayName(providerConfig)} (${providerType}) failed: ${error.message}`);
                     // If a health check fails, mark it unhealthy, which will update error count and lastErrorTime
                     this.markProviderUnhealthy(providerType, providerConfig, error.message);
@@ -2230,6 +2437,7 @@ export class ProviderPoolManager {
                     continue;
                 }
                 
+                if (this._isProviderCredentialPaused(providerType, provider.config)) continue;
                 totalProviders++;
                 providersToCheck.push({ providerType, provider, uuid: provider.config.uuid, customName: provider.config.customName });
             }
@@ -2241,6 +2449,7 @@ export class ProviderPoolManager {
         let failCount = 0;
         
         for (const { providerType, provider, uuid, customName } of providersToCheck) {
+            if (this._isProviderCredentialPaused(providerType, provider.config)) continue;
             const providerCheckStart = Date.now();
             const baseProviderType = this._getBaseProviderType(providerType);
             const checkModelName = provider.config.checkModelName || 
@@ -2266,6 +2475,7 @@ export class ProviderPoolManager {
                     this.markProviderHealthy(providerType, provider.config, false, result.modelName);
                 }
             } catch (error) {
+                if (error.stopCredentialRetry) continue;
                 const checkDuration = Date.now() - providerCheckStart;
                 failCount++;
                 this._log('error', `[ScheduledHealthCheck] ${displayName} (${providerType}) EXCEPTION: ${error.message} (${checkDuration}ms)`);
@@ -2426,6 +2636,7 @@ export class ProviderPoolManager {
                 return { success: true, modelName, errorMessage: null };
             } catch (error) {
                 clearTimeout(timeoutId);
+                if (error.stopCredentialRetry) throw error;
                 lastError = error;
             }
         }

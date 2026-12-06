@@ -5,53 +5,110 @@
 
 import { v4 as uuidv4 } from 'uuid';
 import logger from '../utils/logger.js';
+import {
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_TEMPERATURE,
+    DEFAULT_TOP_P,
+    OPENAI_DEFAULT_MAX_TOKENS,
+    OPENAI_DEFAULT_TEMPERATURE,
+    OPENAI_DEFAULT_TOP_P,
+    OPENAI_DEFAULT_INPUT_TOKEN_LIMIT,
+    OPENAI_DEFAULT_OUTPUT_TOKEN_LIMIT,
+    CLAUDE_DEFAULT_MAX_TOKENS,
+    CLAUDE_DEFAULT_TEMPERATURE,
+    CLAUDE_DEFAULT_TOP_P,
+    CLAUDE_DEFAULT_INPUT_TOKEN_LIMIT,
+    CLAUDE_DEFAULT_OUTPUT_TOKEN_LIMIT,
+    GEMINI_DEFAULT_MAX_TOKENS,
+    GEMINI_DEFAULT_TEMPERATURE,
+    GEMINI_DEFAULT_TOP_P,
+    GEMINI_DEFAULT_INPUT_TOKEN_LIMIT,
+    GEMINI_DEFAULT_OUTPUT_TOKEN_LIMIT,
+    OPENAI_RESPONSES_DEFAULT_MAX_TOKENS,
+    OPENAI_RESPONSES_DEFAULT_TEMPERATURE,
+    OPENAI_RESPONSES_DEFAULT_TOP_P,
+    OPENAI_RESPONSES_DEFAULT_INPUT_TOKEN_LIMIT,
+    OPENAI_RESPONSES_DEFAULT_OUTPUT_TOKEN_LIMIT,
+    getModelDefaultSpec,
+    getClaudeDefaultMaxTokens,
+    getOpenAIDefaultMaxTokens,
+    getGeminiDefaultMaxTokens
+} from '../providers/model-specs.js';
 
-// =============================================================================
-// 常量定义
-// =============================================================================
-
-// 通用默认值
-export const DEFAULT_MAX_TOKENS = 8192;
-export const DEFAULT_TEMPERATURE = 1;
-export const DEFAULT_TOP_P = 0.95;
-
-// =============================================================================
-// OpenAI 相关常量
-// =============================================================================
-export const OPENAI_DEFAULT_MAX_TOKENS = 128000;
-export const OPENAI_DEFAULT_TEMPERATURE = 1;
-export const OPENAI_DEFAULT_TOP_P = 0.95;
-export const OPENAI_DEFAULT_INPUT_TOKEN_LIMIT = 32768;
-export const OPENAI_DEFAULT_OUTPUT_TOKEN_LIMIT = 128000;
-
-// =============================================================================
-// Claude 相关常量
-// =============================================================================
-export const CLAUDE_DEFAULT_MAX_TOKENS = 200000;
-export const CLAUDE_DEFAULT_TEMPERATURE = 1;
-export const CLAUDE_DEFAULT_TOP_P = 0.95;
-
-// =============================================================================
-// Gemini 相关常量
-// =============================================================================
-export const GEMINI_DEFAULT_MAX_TOKENS = 65534;
-export const GEMINI_DEFAULT_TEMPERATURE = 1;
-export const GEMINI_DEFAULT_TOP_P = 0.95;
-export const GEMINI_DEFAULT_INPUT_TOKEN_LIMIT = 32768;
-export const GEMINI_DEFAULT_OUTPUT_TOKEN_LIMIT = 65534;
-
-// =============================================================================
-// OpenAI Responses 相关常量
-// =============================================================================
-export const OPENAI_RESPONSES_DEFAULT_MAX_TOKENS = 128000;
-export const OPENAI_RESPONSES_DEFAULT_TEMPERATURE = 1;
-export const OPENAI_RESPONSES_DEFAULT_TOP_P = 0.95;
-export const OPENAI_RESPONSES_DEFAULT_INPUT_TOKEN_LIMIT = 32768;
-export const OPENAI_RESPONSES_DEFAULT_OUTPUT_TOKEN_LIMIT = 128000;
+export {
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_TEMPERATURE,
+    DEFAULT_TOP_P,
+    OPENAI_DEFAULT_MAX_TOKENS,
+    OPENAI_DEFAULT_TEMPERATURE,
+    OPENAI_DEFAULT_TOP_P,
+    OPENAI_DEFAULT_INPUT_TOKEN_LIMIT,
+    OPENAI_DEFAULT_OUTPUT_TOKEN_LIMIT,
+    CLAUDE_DEFAULT_MAX_TOKENS,
+    CLAUDE_DEFAULT_TEMPERATURE,
+    CLAUDE_DEFAULT_TOP_P,
+    CLAUDE_DEFAULT_INPUT_TOKEN_LIMIT,
+    CLAUDE_DEFAULT_OUTPUT_TOKEN_LIMIT,
+    GEMINI_DEFAULT_MAX_TOKENS,
+    GEMINI_DEFAULT_TEMPERATURE,
+    GEMINI_DEFAULT_TOP_P,
+    GEMINI_DEFAULT_INPUT_TOKEN_LIMIT,
+    GEMINI_DEFAULT_OUTPUT_TOKEN_LIMIT,
+    OPENAI_RESPONSES_DEFAULT_MAX_TOKENS,
+    OPENAI_RESPONSES_DEFAULT_TEMPERATURE,
+    OPENAI_RESPONSES_DEFAULT_TOP_P,
+    OPENAI_RESPONSES_DEFAULT_INPUT_TOKEN_LIMIT,
+    OPENAI_RESPONSES_DEFAULT_OUTPUT_TOKEN_LIMIT,
+    getModelDefaultSpec,
+    getClaudeDefaultMaxTokens,
+    getOpenAIDefaultMaxTokens,
+    getGeminiDefaultMaxTokens
+};
 
 // =============================================================================
 // 通用辅助函数
 // =============================================================================
+
+/**
+ * Vertex Claude 对历史 thinking 块的签名有最低长度要求：短于此值的串会被判为
+ * "Invalid signature"，缺字段则是 "thinking.signature: Field required"。
+ */
+export const MIN_VALID_THOUGHT_SIGNATURE_LENGTH = 50;
+
+/**
+ * 判断一个 thinking 块的签名能否原样回传给上游。
+ * 只接受字符串且长度达到下限；非字符串（对象、数字）与空串一律视为无效，
+ * 避免 truthy 判断放行一个上游本来就会拒收的值。
+ * @param {*} signature - 待检查的签名字段
+ * @returns {boolean}
+ */
+export function hasUsableThinkingSignature(signature) {
+    return typeof signature === 'string' && signature.length >= MIN_VALID_THOUGHT_SIGNATURE_LENGTH;
+}
+
+/**
+ * 在 block.signature 与 block.thoughtSignature 之间取一个可用签名。
+ * signature 优先；它无效时退回 thoughtSignature，两者都不合格则返回 null。
+ * @param {object} block - 含 signature / thoughtSignature 字段的块
+ * @returns {string|null}
+ */
+export function pickThinkingSignature(block) {
+    if (hasUsableThinkingSignature(block?.signature)) return block.signature;
+    if (hasUsableThinkingSignature(block?.thoughtSignature)) return block.thoughtSignature;
+    return null;
+}
+
+/**
+ * 把签名字段缩成一句可放进日志的描述，避免整串签名淹没日志。
+ * @param {*} signature - 待描述的签名字段
+ * @returns {string}
+ */
+export function describeSignature(signature) {
+    if (signature === undefined || signature === null) return 'absent';
+    if (typeof signature !== 'string') return `non-string(${typeof signature})`;
+    if (signature.length === 0) return 'empty';
+    return `len=${signature.length}`;
+}
 
 /**
  * 判断值是否为 undefined 或 0，并返回默认值
@@ -131,8 +188,8 @@ export function applySystemPromptReplacements(content, replacements = []) {
     }
     let newContent = content;
     for (const replacement of replacements) {
-        if (replacement.old !== undefined && replacement.new !== undefined) {
-            if (typeof replacement.old === 'string') {
+        if (replacement?.old !== undefined && replacement.new !== undefined) {
+            if (typeof replacement.old === 'string' && replacement.old.length > 0) {
                 // 简单字符串全量替换
                 newContent = newContent.split(replacement.old).join(replacement.new);
             } else if (replacement.old instanceof RegExp || (typeof replacement.old === 'object' && replacement.old !== null)) {

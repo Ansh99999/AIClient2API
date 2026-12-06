@@ -6,8 +6,10 @@ import * as crypto from 'crypto'; // Import crypto for MD5 hashing
 import logger from './logger.js';
 import { convertData, getOpenAIStreamChunkStop, releaseStreamState } from '../convert/convert.js';
 import { ProviderStrategyFactory } from './provider-strategies.js';
+import { clearRequestSystemPrompts, replaceRequestSystemPrompts } from './system-prompt-replacements.js';
 import { getPluginManager } from '../core/plugin-manager.js';
 import { MODEL_PROTOCOL_PREFIX, MODEL_PROVIDER } from './constants.js';
+import { getModelDefaultSpec } from '../providers/model-specs.js';
 
 // ==================== 时间与时区 ====================
 
@@ -321,6 +323,57 @@ export function getRateLimitCooldownRecoveryTime(error, config = {}, now = Date.
     return new Date(now + cappedCooldownMs + jitter);
 }
 
+function formatQuotaRecovery(recoveryTime) {
+    if (!(recoveryTime instanceof Date) || Number.isNaN(recoveryTime.getTime())) return '';
+    return ` Quota is expected to recover at ${recoveryTime.toISOString()}.`;
+}
+
+async function hasAlternateAfterQuotaExhaustion(providerPoolManager, config, model, providerType, exhaustedUuids) {
+    if (!providerPoolManager?.selectProviderWithFallback) return false;
+    const selected = await providerPoolManager.selectProviderWithFallback(providerType, model, {
+        skipUsageCount: true,
+        excludeUuids: exhaustedUuids
+    });
+    return Boolean(selected?.config?.uuid && !exhaustedUuids.includes(selected.config.uuid));
+}
+
+function applyCredentialCooldown(error, config, providerPoolManager, providerType, pooluuid, logPrefix, model = null) {
+    if (error?.stopCredentialRetry) return { recoveryTime: null, credentialMarkedUnhealthy: false, quotaExhausted: false };
+    const quotaExhausted = error?.quotaExhausted === true;
+    const quotaRecoveryTime = error?.quotaRecoveryTime instanceof Date && !Number.isNaN(error.quotaRecoveryTime.getTime())
+        ? error.quotaRecoveryTime
+        : null;
+    const rateLimitRecoveryTime = quotaRecoveryTime || getRateLimitCooldownRecoveryTime(error, config);
+    if (!rateLimitRecoveryTime || !providerPoolManager || !pooluuid) {
+        return { recoveryTime: quotaRecoveryTime, credentialMarkedUnhealthy: false, quotaExhausted };
+    }
+
+    const reason = quotaRecoveryTime
+        ? '429 RESOURCE_EXHAUSTED - quota recovery scheduled'
+        : '429 Too Many Requests - short cooldown';
+    logger.info(`[Provider Pool] ${logPrefix} applying cooldown for ${providerType} (${pooluuid}) until ${rateLimitRecoveryTime.toISOString()}`);
+    // Antigravity Gemini and third-party (Claude/GPT) quotas are independent books.
+    // Quarantine only the exhausted family so the account stays usable for the other.
+    if (quotaExhausted && quotaRecoveryTime && providerType === MODEL_PROVIDER.ANTIGRAVITY &&
+        model && typeof providerPoolManager.markAntigravityQuotaExhausted === 'function') {
+        providerPoolManager.markAntigravityQuotaExhausted(providerType, {
+            uuid: pooluuid
+        }, {
+            model,
+            recoveryTime: quotaRecoveryTime,
+            errorMessage: reason
+        });
+    } else {
+        providerPoolManager.markProviderUnhealthyWithRecoveryTime(providerType, {
+            uuid: pooluuid
+        }, reason, rateLimitRecoveryTime);
+    }
+    if (quotaRecoveryTime && !String(error.message || '').includes('Quota is expected to recover')) {
+        error.message = `${error.message || 'Quota exhausted.'}${formatQuotaRecovery(quotaRecoveryTime)}`;
+    }
+    return { recoveryTime: rateLimitRecoveryTime, credentialMarkedUnhealthy: true, quotaExhausted };
+}
+
 // ==================== API 常量 ====================
 
 export const API_ACTIONS = {
@@ -446,17 +499,17 @@ function appendCustomModelsToModelList(clientModelList, customEntries, providerT
                 return;
             }
 
+            const modelSpec = getModelDefaultSpec(entry.modelId || entry.id, entry.provider || providerType);
             const modelResponse = {
                 name: `models/${entry.id}`,
                 baseModelId: entry.id,
                 version: 'v1',
                 displayName: entry.config.name || entry.id,
                 description: entry.config.description || `Model ${entry.modelId} provided by ${entry.provider || providerType}`,
+                inputTokenLimit: hasMetadataValue(entry.config.contextLength) ? entry.config.contextLength : modelSpec.contextLength,
+                outputTokenLimit: hasMetadataValue(entry.config.maxTokens) ? entry.config.maxTokens : modelSpec.maxOutputTokens,
                 supportedGenerationMethods: ['generateContent', 'countTokens']
             };
-
-            if (hasMetadataValue(entry.config.contextLength)) modelResponse.inputTokenLimit = entry.config.contextLength;
-            if (hasMetadataValue(entry.config.maxTokens)) modelResponse.outputTokenLimit = entry.config.maxTokens;
 
             models.push(modelResponse);
         });
@@ -525,6 +578,7 @@ export function getProtocolPrefix(provider) {
     // Special cases for OpenAI-compatible dedicated providers.
     if (provider === 'atlascloud' || provider.startsWith('atlascloud-') ||
         provider === 'qiniu' || provider.startsWith('qiniu-') ||
+        provider === 'apimart' || provider.startsWith('apimart-') ||
         provider === 'fenno' || provider.startsWith('fenno-') ||
         provider === 'github-copilot' || provider.startsWith('github-copilot-')) {
         return MODEL_PROTOCOL_PREFIX.OPENAI;
@@ -681,7 +735,7 @@ export function getClientIp(req, config = {}) {
  */
 export function getRequestBody(req, options = {}) {
     return new Promise((resolve, reject) => {
-        let body = '';
+        const chunks = [];
         let receivedBytes = 0;
         let settled = false;
         const maxBytes = Number(options.maxBytes) > 0 ? Number(options.maxBytes) : DEFAULT_REQUEST_BODY_MAX_BYTES;
@@ -725,11 +779,13 @@ export function getRequestBody(req, options = {}) {
                 rejectTooLarge(error);
                 return;
             }
-            body += chunk.toString();
+            chunks.push(chunk);
         });
         req.on('end', () => {
             if (settled) return;
             settled = true;
+            // UTF-8 字符可能跨 chunk，必须收齐原始字节后再解码。
+            const body = Buffer.concat(chunks).toString('utf8');
             if (!body) {
                 return resolve({});
             }
@@ -800,7 +856,7 @@ export function isAuthorized(req, requestUrl, REQUIRED_API_KEY) {
         return true;
     }
 
-    logger.info(`[Auth] Unauthorized request denied. Bearer: "${authHeader ? 'present' : 'N/A'}", Query Key: "${queryKey}", x-goog-api-key: "${googApiKey}", x-api-key: "${claudeApiKey}"`);
+    logger.info(`[Auth] Unauthorized request denied. Bearer: "${authHeader ? 'present' : 'N/A'}", Query Key: "${queryKey ? 'present' : 'N/A'}", x-goog-api-key: "${googApiKey ? 'present' : 'N/A'}", x-api-key: "${claudeApiKey ? 'present' : 'N/A'}"`);
     return false;
 }
 
@@ -891,7 +947,7 @@ function throwIfUpstreamResponseFailed(response, provider, providerLabel = provi
  * @param {string} [failureLabel='upstream response failure'] - 归一化失败类型
  * @returns {Promise<{retry: boolean, result?: object, responseFailureRetry?: number}>}
  */
-async function resolveRetryableUpstreamResponse(CONFIG, model, attemptsMade, logPrefix, providerLabel = 'Upstream', failureLabel = 'upstream response failure') {
+async function resolveRetryableUpstreamResponse(CONFIG, model, attemptsMade, logPrefix, providerLabel = 'Upstream', failureLabel = 'upstream response failure', excludeUuids = []) {
     const retryMax = CONFIG?.EMPTY_RESPONSE_MAX_RETRIES ?? 2;
     const retryDelayMs = CONFIG?.EMPTY_RESPONSE_RETRY_DELAY_MS ?? 500;
 
@@ -908,7 +964,21 @@ async function resolveRetryableUpstreamResponse(CONFIG, model, attemptsMade, log
     try {
         // 动态导入以避免循环依赖
         const { getApiServiceWithFallback } = await import('../services/service-manager.js');
-        const result = await getApiServiceWithFallback(CONFIG, model, { acquireSlot: true });
+        const filteredExcludes = Array.isArray(excludeUuids) ? excludeUuids.filter(Boolean) : [];
+        let result = null;
+        if (filteredExcludes.length > 0) {
+            try {
+                result = await getApiServiceWithFallback(CONFIG, model, {
+                    acquireSlot: true,
+                    excludeUuids: filteredExcludes
+                });
+            } catch (excludeErr) {
+                logger.info(`${logPrefix} No alternate credential available outside failed list for ${failureLabel}; falling back to full pool.`);
+            }
+        }
+        if (!result || !result.service) {
+            result = await getApiServiceWithFallback(CONFIG, model, { acquireSlot: true });
+        }
 
         if (result && result.service) {
             logger.info(`${logPrefix} Retrying ${failureLabel} from ${providerLabel} with credential: ${result.uuid} (provider: ${result.actualProviderType})`);
@@ -929,6 +999,32 @@ export async function handleStreamRequest(res, service, model, requestBody, from
     let fullOldResponseJson = '';
     let responseClosed = false;
     let anyDataSent = retryContext?.anyDataSent || false; // 跟踪是否已向客户端发送过任何数据
+    const streamHeadersSent = retryContext?.streamHeadersSent || { value: Boolean(res?.headersSent) };
+    const ensureStreamHeaders = async () => {
+        if (streamHeadersSent.value || res.headersSent) {
+            streamHeadersSent.value = true;
+            return;
+        }
+        streamHeadersSent.value = true;
+        await handleUnifiedResponse(res, '', true);
+    };
+    const writeStreamTerminalError = async (err, fallbackStatus = 500) => {
+        if (clientDisconnected.value || res.writableEnded) return;
+        try {
+            if (!streamHeadersSent.value && !res.headersSent) {
+                const rawStatusCode = err?.status || err?.statusCode || err?.response?.status || err?.code || fallbackStatus;
+                const statusCode = ensureValidStatusCode(rawStatusCode);
+                const errorResponse = createErrorResponse(err, fromProvider);
+                await handleUnifiedResponse(res, JSON.stringify(errorResponse), false, statusCode);
+                return;
+            }
+            const errorPayload = createStreamErrorResponse(err, fromProvider, nextResponseSequenceNumberRef.value);
+            res.write(errorPayload);
+            res.end();
+        } catch (writeErr) {
+            logger.error('[Stream] Failed to write error response:', writeErr.message);
+        }
+    };
     
     // 重试上下文：包含 CONFIG 和重试计数
     // maxRetries: 凭证切换最大次数（跨凭证），默认 5 次
@@ -966,22 +1062,226 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         res.on('error', onClientError);
     }
 
-    // 只在首次请求时发送响应头，重试时跳过（响应头已发送）
-    if (!isRetry) {
-        await handleUnifiedResponse(res, '', true);
-    }
-
     let hasToolCall = false;
     let hasMessageStop = false; // 跟踪是否已经发送过结束标志（message_stop / done）
+    const nextResponseSequenceNumberRef = retryContext?.nextResponseSequenceNumberRef || { value: 0 };
     // finally 必须能访问这两个值：客户端 close、上游 throw 和无终止块 EOF 都要释放状态。
     // generateContentStream 初始化失败前 streamRequestId 仍为空，安全跳过清理。
     let needsConversion = false;
     let streamRequestId = null;
+    const clientProtocol = getProtocolPrefix(fromProvider);
+    let shouldNormalizeClaudeStream = false;
+
+    // 只用于“转换后输出为 Claude”的流。原生 Claude 流不进入该状态机，必须原样透传。
+    // 重试帧复用同一个状态，避免首次空流后重试产生第二个 message_start 或遗失 block stop。
+    const claudeStreamState = retryContext?.claudeStreamState || {
+        started: false,
+        nextIndex: 0,
+        current: null,
+        open: new Map(),
+        indexesUnreliable: false,
+        sawToolUse: false,
+        stopReasonSeen: false,
+        messageStopSent: false
+    };
+    const isClaudeToolBlock = type => type === 'tool_use' || type === 'server_tool_use';
+    const CLAUDE_DELTA_BLOCK = {
+        thinking_delta: 'thinking',
+        signature_delta: 'thinking',
+        text_delta: 'text'
+    };
+    const claudeStreamFix = (chunk, out) => {
+        const eventType = chunk?.type;
+        if (!eventType) {
+            out.push(chunk);
+            return;
+        }
+
+        const closeBlock = block => {
+            if (!block) return;
+            out.push({ type: 'content_block_stop', index: block.index });
+            claudeStreamState.open.delete(block.sourceIndex);
+            if (claudeStreamState.current === block) claudeStreamState.current = null;
+        };
+        const closeCurrent = () => closeBlock(claudeStreamState.current);
+        const closeAllOpen = () => {
+            for (const block of claudeStreamState.open.values()) {
+                out.push({ type: 'content_block_stop', index: block.index });
+            }
+            claudeStreamState.open.clear();
+            claudeStreamState.current = null;
+        };
+        const ensureMessageStart = () => {
+            if (claudeStreamState.started) return;
+            claudeStreamState.started = true;
+            out.push({
+                type: 'message_start',
+                message: {
+                    id: `msg_${Date.now().toString(36)}`,
+                    type: 'message',
+                    role: 'assistant',
+                    model,
+                    content: [],
+                    stop_reason: null,
+                    stop_sequence: null,
+                    usage: { input_tokens: 0, output_tokens: 0 }
+                }
+            });
+        };
+        const startSyntheticBlock = blockType => {
+            const index = claudeStreamState.nextIndex++;
+            // 合成块也必须登记进 open，收尾时才会被 closeAllOpen 关闭；
+            // sourceIndex 用字符串键，永不与转换器提供的整数索引相撞。
+            const opened = {
+                index,
+                sourceIndex: `synthetic-${index}`,
+                type: blockType,
+                toolId: null,
+                ownsSourceIndex: false
+            };
+            claudeStreamState.open.set(opened.sourceIndex, opened);
+            claudeStreamState.current = opened;
+            if (isClaudeToolBlock(blockType)) claudeStreamState.sawToolUse = true;
+            out.push({
+                type: 'content_block_start',
+                index,
+                content_block: blockType === 'thinking'
+                    ? { type: 'thinking', thinking: '' }
+                    : { type: 'text', text: '' }
+            });
+        };
+
+        // Converted streams normally do not include this event, but preserve one if a converter does.
+        if (eventType === 'message_start') {
+            if (!claudeStreamState.started) {
+                claudeStreamState.started = true;
+                out.push(chunk);
+            }
+            return;
+        }
+
+        ensureMessageStart();
+
+        if (eventType === 'content_block_start') {
+            const blockType = chunk.content_block?.type || 'text';
+            const suppliedIndex = Number.isInteger(chunk.index) ? chunk.index : null;
+            const sourceKnown = suppliedIndex !== null && !claudeStreamState.open.has(suppliedIndex);
+            const sourceIndex = sourceKnown ? suppliedIndex : claudeStreamState.nextIndex;
+            // Gemini repeats index 0 for every call. Once an index is reused it is not an identity,
+            // so later argument fragments follow the call that just opened.
+            if (suppliedIndex !== null && claudeStreamState.open.has(suppliedIndex)) {
+                claudeStreamState.indexesUnreliable = true;
+            }
+            // 只有没有可靠源索引的合成块，才在类型切换时提前关闭。
+            // 带源索引的文本/思考块必须留到它自己的 content_block_stop，
+            // 否则先开文本再开工具时，文本块被删掉，后续工具参数会因为找不到原块而被截断。
+            if (claudeStreamState.current && !claudeStreamState.current.ownsSourceIndex) closeCurrent();
+
+            const index = claudeStreamState.nextIndex++;
+            const block = chunk.content_block ? { ...chunk.content_block } : { type: blockType, text: '' };
+            if (blockType === 'thinking' && typeof block.thinking !== 'string') block.thinking = '';
+            if (blockType === 'text' && typeof block.text !== 'string') block.text = '';
+            const opened = {
+                index,
+                sourceIndex,
+                type: blockType,
+                toolId: isClaudeToolBlock(blockType) ? block.id || null : null,
+                ownsSourceIndex: sourceKnown
+            };
+            claudeStreamState.open.set(sourceIndex, opened);
+            claudeStreamState.current = opened;
+            if (isClaudeToolBlock(blockType)) claudeStreamState.sawToolUse = true;
+            out.push({ ...chunk, index, content_block: block });
+            return;
+        }
+
+        if (eventType === 'content_block_delta') {
+            const deltaType = chunk.delta?.type;
+            if (deltaType === 'input_json_delta') {
+                const addressed = Number.isInteger(chunk.index) ? claudeStreamState.open.get(chunk.index) : null;
+                // A source index identifies a call only while indexes are unique.
+                // Gemini repeats 0, so only its first call claims 0; later calls follow current.
+                const target = !claudeStreamState.indexesUnreliable
+                    && addressed?.ownsSourceIndex
+                    && isClaudeToolBlock(addressed.type)
+                    ? addressed
+                    : null;
+                if (target) {
+                    claudeStreamState.current = target;
+                    out.push({ ...chunk, index: target.index });
+                } else if (claudeStreamState.current && isClaudeToolBlock(claudeStreamState.current.type)) {
+                    out.push({ ...chunk, index: claudeStreamState.current.index });
+                } else {
+                    closeCurrent();
+                    startSyntheticBlock('text');
+                    out.push({
+                        type: 'content_block_delta',
+                        index: claudeStreamState.current.index,
+                        delta: { type: 'text_delta', text: chunk.delta?.partial_json || '' }
+                    });
+                }
+                return;
+            }
+
+            const blockType = CLAUDE_DELTA_BLOCK[deltaType] || 'text';
+            const addressed = Number.isInteger(chunk.index) ? claudeStreamState.open.get(chunk.index) : null;
+            const target = !claudeStreamState.indexesUnreliable
+                && addressed?.ownsSourceIndex
+                && addressed.type === blockType
+                ? addressed
+                : null;
+            if (target) {
+                claudeStreamState.current = target;
+            } else if (!claudeStreamState.current || claudeStreamState.current.type !== blockType) {
+                closeCurrent();
+                startSyntheticBlock(blockType);
+            }
+            out.push({ ...chunk, index: claudeStreamState.current.index });
+            return;
+        }
+
+        if (eventType === 'content_block_stop') {
+            const addressed = Number.isInteger(chunk.index) ? claudeStreamState.open.get(chunk.index) : null;
+            if (!claudeStreamState.indexesUnreliable && addressed?.ownsSourceIndex) closeBlock(addressed);
+            else closeCurrent();
+            return;
+        }
+
+        if (eventType === 'message_delta') {
+            closeAllOpen();
+            if (chunk.delta?.stop_reason) claudeStreamState.stopReasonSeen = true;
+            out.push(chunk);
+            return;
+        }
+
+        if (eventType === 'message_stop') {
+            if (claudeStreamState.open.size === 0) closeCurrent();
+            closeAllOpen();
+            if (!claudeStreamState.stopReasonSeen) {
+                out.push({
+                    type: 'message_delta',
+                    delta: { stop_reason: claudeStreamState.sawToolUse ? 'tool_use' : 'end_turn' },
+                    usage: { output_tokens: 0 }
+                });
+                claudeStreamState.stopReasonSeen = true;
+            }
+            if (!claudeStreamState.messageStopSent) {
+                out.push(chunk);
+                claudeStreamState.messageStopSent = true;
+            }
+            return;
+        }
+
+        out.push(chunk);
+    };
 
     try {
         // fs.writeFile('request'+Date.now()+'.json', JSON.stringify(requestBody));
         // The service returns a stream in its native format (toProvider).
         needsConversion = getProtocolPrefix(fromProvider) !== getProtocolPrefix(toProvider);
+        // 在创建 generator 前确定：若首次尝试空流/初始化失败后递归重试，外层 finally
+        // 仍需知道它负责的是转换后的 Claude 流，才能用共享状态完成收尾。
+        shouldNormalizeClaudeStream = clientProtocol === MODEL_PROTOCOL_PREFIX.CLAUDE && needsConversion;
         requestBody.model = model;
         const nativeStream = await service.generateContentStream(model, requestBody);
         
@@ -990,7 +1290,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         if (requestBody.model && requestBody.model !== model) {
             model = requestBody.model;
         }
-        const addEvent = getProtocolPrefix(fromProvider) === MODEL_PROTOCOL_PREFIX.CLAUDE || getProtocolPrefix(fromProvider) === MODEL_PROTOCOL_PREFIX.OPENAI_RESPONSES;
+        const addEvent = clientProtocol === MODEL_PROTOCOL_PREFIX.CLAUDE || clientProtocol === MODEL_PROTOCOL_PREFIX.OPENAI_RESPONSES;
         // 为每个请求生成唯一 ID，用于在单例 converter 中隔离并发流状态。
         streamRequestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 
@@ -1040,10 +1340,17 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                 continue;
             }
 
-            // 处理 chunkToSend 可能是数组或对象的情况
+            // 处理 chunkToSend 可能是数组或对象的情况。
             const chunksToSend = Array.isArray(chunkToSend) ? chunkToSend : [chunkToSend];
+            let outChunks = chunksToSend;
+            if (shouldNormalizeClaudeStream) {
+                outChunks = [];
+                for (const convertedChunk of chunksToSend) {
+                    claudeStreamFix(convertedChunk, outChunks);
+                }
+            }
 
-            for (const chunk of chunksToSend) {
+            for (const chunk of outChunks) {
                 // 再次检查客户端连接状态
                 if (clientDisconnected.value) {
                     break;
@@ -1097,6 +1404,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                     // fullResponseJson += chunk.type+"\n";
                     if (!clientDisconnected.value && !res.writableEnded) {
                         try {
+                            await ensureStreamHeaders();
                             res.write(`event: ${chunk.type}\n`);
                             anyDataSent = true;
                         } catch (writeErr) {
@@ -1112,8 +1420,15 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                 // fullResponseJson += JSON.stringify(chunk)+"\n\n";
                 if (!clientDisconnected.value && !res.writableEnded) {
                     try {
+                        await ensureStreamHeaders();
                         res.write(`data: ${JSON.stringify(chunk)}\n\n`);
                         anyDataSent = true;
+                        if (clientProtocol === MODEL_PROTOCOL_PREFIX.OPENAI_RESPONSES) {
+                            const sequence = chunk?.sequence_number;
+                            nextResponseSequenceNumberRef.value = Number.isInteger(sequence) && sequence >= 0
+                                ? Math.max(nextResponseSequenceNumberRef.value, sequence + 1)
+                                : nextResponseSequenceNumberRef.value + 1;
+                        }
                     } catch (writeErr) {
                         logger.error('[Stream] Failed to write data:', writeErr.message);
                         clientDisconnected.value = true;
@@ -1155,15 +1470,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         if (anyDataSent) {
             logger.info(`[Stream Retry] Cannot retry: data already sent to client`);
             // 直接发送错误并结束
-            const errorPayload = createStreamErrorResponse(error, fromProvider);
-            if (!res.writableEnded) {
-                try {
-                    res.write(errorPayload);
-                    res.end();
-                } catch (writeErr) {
-                    logger.error('[Stream] Failed to write error response:', writeErr.message);
-                }
-            }
+            await writeStreamTerminalError(error, 502);
             responseClosed = true;
             return;
         }
@@ -1173,7 +1480,16 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         if (error.isRetryableUpstreamResponseFailure || error.isEmptyUpstreamResponse) {
             const attemptsMade = retryContext?.responseFailureRetry ?? retryContext?.emptyResponseRetry ?? 0;
             const failureLabel = error.responseFailureLabel || 'upstream response failure';
-            const outcome = await resolveRetryableUpstreamResponse(CONFIG, model, attemptsMade, '[Stream Retry]', toProvider, failureLabel);
+            const failedResponseUuids = [...new Set([...(retryContext?.failedResponseUuids || []), pooluuid].filter(Boolean))];
+            const outcome = await resolveRetryableUpstreamResponse(
+                CONFIG,
+                model,
+                attemptsMade,
+                '[Stream Retry]',
+                toProvider,
+                failureLabel,
+                failedResponseUuids
+            );
 
             if (outcome.retry) {
                 const { result, responseFailureRetry } = outcome;
@@ -1183,8 +1499,12 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                     currentRetry,
                     maxRetries,
                     responseFailureRetry,
+                    failedResponseUuids,
                     clientDisconnected,
-                    anyDataSent
+                    anyDataSent,
+                    streamHeadersSent,
+                    nextResponseSequenceNumberRef,
+                    claudeStreamState
                 };
 
                 return await handleStreamRequest(
@@ -1205,15 +1525,8 @@ export async function handleStreamRequest(res, service, model, requestBody, from
 
             const giveUpError = new Error(`${toProvider} upstream response failed with ${failureLabel} after ${attemptsMade} retr${attemptsMade === 1 ? 'y' : 'ies'} using the same request. Please try again, or /clear your session if this keeps happening.`);
             giveUpError.status = 502;
-            const errorPayload = createStreamErrorResponse(giveUpError, fromProvider);
-            if (!clientDisconnected.value && !res.writableEnded) {
-                try {
-                    res.write(errorPayload);
-                    res.end();
-                } catch (writeErr) {
-                    logger.error('[Stream] Failed to write error response:', writeErr.message);
-                }
-            }
+            giveUpError.responseFailureCode = error.responseFailureCode || 'UPSTREAM_RESPONSE_FAILURE';
+            await writeStreamTerminalError(giveUpError, 502);
             responseClosed = true;
             return;
         }
@@ -1229,14 +1542,8 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         // 检查凭证是否已在底层被标记为不健康（避免重复标记）
         let credentialMarkedUnhealthy = error.credentialMarkedUnhealthy === true;
 
-        const rateLimitRecoveryTime = getRateLimitCooldownRecoveryTime(error, CONFIG);
-        if (rateLimitRecoveryTime && providerPoolManager && pooluuid) {
-            logger.info(`[Provider Pool] Applying 429 cooldown for ${toProvider} (${pooluuid}) until ${rateLimitRecoveryTime.toISOString()}`);
-            providerPoolManager.markProviderUnhealthyWithRecoveryTime(toProvider, {
-                uuid: pooluuid
-            }, '429 Too Many Requests - short cooldown', rateLimitRecoveryTime);
-            credentialMarkedUnhealthy = true;
-        }
+        const cooldown = applyCredentialCooldown(error, CONFIG, providerPoolManager, toProvider, pooluuid, '[Stream]', model);
+        if (cooldown.credentialMarkedUnhealthy) credentialMarkedUnhealthy = true;
         
         // 如果底层未标记，且不跳过错误计数，则在此处标记
         if (!credentialMarkedUnhealthy && !skipErrorCount && providerPoolManager && pooluuid) {
@@ -1257,20 +1564,33 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         if (shouldSwitchCredential && !credentialMarkedUnhealthy) {
             credentialMarkedUnhealthy = true; // 触发下面的重试逻辑
         }
+
+        // 额度耗尽后交给现有选择逻辑判断。它会同时看当前池、fallback 链和模型映射，
+        // 并排除这次请求里已经确认耗尽的全部账号。手写预查会漏掉模型映射。
+        const exhaustedUuids = cooldown.quotaExhausted
+            ? [...new Set([...(retryContext?.exhaustedUuids || []), pooluuid].filter(Boolean))]
+            : [];
+        const quotaHasAlternate = !cooldown.quotaExhausted || await hasAlternateAfterQuotaExhaustion(providerPoolManager, CONFIG, model, toProvider, exhaustedUuids);
+        if (cooldown.quotaExhausted && !quotaHasAlternate) {
+            logger.info(`[Stream Retry] Quota exhausted for ${toProvider} (${pooluuid}) and no alternate credential exists. Returning immediately.`);
+        }
         
         // 凭证已被标记为不健康后，尝试切换到新凭证重试
         // 不再依赖状态码判断，只要凭证被标记不健康且可以重试，就尝试切换
-        if (credentialMarkedUnhealthy && currentRetry < maxRetries && providerPoolManager && CONFIG) {
-            // 增加10秒内的随机等待时间，避免所有请求同时切换凭证
-            const randomDelay = Math.floor(Math.random() * 10000); // 0-10000毫秒
+        if (!error.stopCredentialRetry && credentialMarkedUnhealthy && quotaHasAlternate && currentRetry < maxRetries && providerPoolManager && CONFIG) {
+            // 额度耗尽已经知道要换号，不再随机空等。其它凭证切换仍保留 10 秒内抖动。
+            const randomDelay = cooldown.quotaExhausted ? 0 : Math.floor(Math.random() * 10000);
             logger.info(`[Stream Retry] Credential marked unhealthy. Waiting ${randomDelay}ms before retry ${currentRetry + 1}/${maxRetries} with different credential...`);
-            await new Promise(resolve => setTimeout(resolve, randomDelay));
+            if (randomDelay > 0) await new Promise(resolve => setTimeout(resolve, randomDelay));
             
             try {
                 // 动态导入以避免循环依赖
                 const { getApiServiceWithFallback } = await import('../services/service-manager.js');
                 // 使用 acquireSlot: true 以占用新凭证的并发插槽
-                const result = await getApiServiceWithFallback(CONFIG, model, { acquireSlot: true });
+                const result = await getApiServiceWithFallback(CONFIG, model, {
+                    acquireSlot: true,
+                    excludeUuids: exhaustedUuids
+                });
                 
                 if (result && result.service) {
                     logger.info(`[Stream Retry] Switched to new credential: ${result.uuid} (provider: ${result.actualProviderType})`);
@@ -1278,11 +1598,15 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                     // 使用新服务重试
                     const newRetryContext = {
                         ...retryContext,
+                        exhaustedUuids: cooldown.quotaExhausted ? exhaustedUuids : retryContext?.exhaustedUuids,
                         CONFIG,
                         currentRetry: currentRetry + 1,
                         maxRetries,
                         clientDisconnected,  // 传递断开状态
-                        anyDataSent          // 传递数据发送状态
+                        anyDataSent,         // 传递数据发送状态
+                        streamHeadersSent,   // 传递响应头发送状态
+                        nextResponseSequenceNumberRef,
+                        claudeStreamState
                     };
                     
                     // 递归调用，使用新的服务
@@ -1308,16 +1632,8 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             }
         }
 
-        // 使用新方法创建符合 fromProvider 格式的流式错误响应
-        const errorPayload = createStreamErrorResponse(error, fromProvider);
-        if (!clientDisconnected.value && !res.writableEnded) {
-            try {
-                res.write(errorPayload);
-                res.end();
-            } catch (writeErr) {
-                logger.error('[Stream] Failed to write error response:', writeErr.message);
-            }
-        }
+        // 未提交 SSE 头时返回规范的 HTTP 状态码 + JSON 错误体；已提交则写 SSE error 帧。
+        await writeStreamTerminalError(error, 500);
         responseClosed = true;
     } finally {
         // 单例转换器中的 Gemini → OpenAI 状态不能只依赖上游 finishReason 清理。
@@ -1339,9 +1655,10 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             res.off('error', onClientError);
         }
         
-        // 只在非重试或重试失败时才发送结束标记
-        // 如果是重试成功，递归调用会处理结束标记
-        if (!responseClosed && !clientDisconnected.value && !isRetry) {
+        // 只在非重试且已实际提交 SSE 流时才发送结束标记
+        // 如果重试在未发头阶段彻底失败，writeStreamTerminalError 已经通过 JSON 响应结束 res（res.writableEnded === true），
+        // 且 streamHeadersSent.value 为 false，绝不能再往未发头的响应里写 SSE [DONE]。
+        if (!responseClosed && !clientDisconnected.value && !isRetry && streamHeadersSent.value) {
             // 根据客户端协议发送相应的流式结束标记
             const clientProtocol = getProtocolPrefix(fromProvider);
             if (!res.writableEnded) {
@@ -1354,7 +1671,16 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                         // OpenAI Responses 以 response.completed/response.incomplete（或 error）作为结束事件。
                         // 连接关闭即表示流结束；不要再追加 `event: done` + `data: {}`，否则会触发下游类型校验失败（AI_TypeValidationError）。
                     } else if (clientProtocol === MODEL_PROTOCOL_PREFIX.CLAUDE) {
-                        if (!hasMessageStop) {
+                        if (shouldNormalizeClaudeStream) {
+                            const closingChunks = [];
+                            claudeStreamFix({ type: 'message_stop' }, closingChunks);
+                            for (const closingChunk of closingChunks) {
+                                res.write(`event: ${closingChunk.type}\n`);
+                                res.write(`data: ${JSON.stringify(closingChunk)}\n\n`);
+                            }
+                            hasMessageStop = claudeStreamState.messageStopSent;
+                        } else if (!hasMessageStop) {
+                            // Native Claude stream: no normalization, only add the missing outer stop marker.
                             res.write('event: message_stop\n');
                             res.write('data: {"type":"message_stop"}\n\n');
                             hasMessageStop = true;
@@ -1455,7 +1781,16 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         if (error.isRetryableUpstreamResponseFailure || error.isEmptyUpstreamResponse) {
             const attemptsMade = retryContext?.responseFailureRetry ?? retryContext?.emptyResponseRetry ?? 0;
             const failureLabel = error.responseFailureLabel || 'upstream response failure';
-            const outcome = await resolveRetryableUpstreamResponse(CONFIG, model, attemptsMade, '[Unary Retry]', toProvider, failureLabel);
+            const failedResponseUuids = [...new Set([...(retryContext?.failedResponseUuids || []), pooluuid].filter(Boolean))];
+            const outcome = await resolveRetryableUpstreamResponse(
+                CONFIG,
+                model,
+                attemptsMade,
+                '[Unary Retry]',
+                toProvider,
+                failureLabel,
+                failedResponseUuids
+            );
 
             if (outcome.retry) {
                 const { result, responseFailureRetry } = outcome;
@@ -1464,7 +1799,8 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                     CONFIG,
                     currentRetry,
                     maxRetries,
-                    responseFailureRetry
+                    responseFailureRetry,
+                    failedResponseUuids
                 };
 
                 return await handleUnaryRequest(
@@ -1485,6 +1821,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
 
             const giveUpError = new Error(`${toProvider} upstream response failed with ${failureLabel} after ${attemptsMade} retr${attemptsMade === 1 ? 'y' : 'ies'} using the same request. Please try again, or /clear your session if this keeps happening.`);
             giveUpError.status = 502;
+            giveUpError.responseFailureCode = error.responseFailureCode || 'UPSTREAM_RESPONSE_FAILURE';
             const errorResponse = createErrorResponse(giveUpError, fromProvider);
             await handleUnifiedResponse(res, JSON.stringify(errorResponse), false, 502);
             return;
@@ -1501,14 +1838,8 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         // 检查凭证是否已在底层被标记为不健康（避免重复标记）
         let credentialMarkedUnhealthy = error.credentialMarkedUnhealthy === true;
 
-        const rateLimitRecoveryTime = getRateLimitCooldownRecoveryTime(error, CONFIG);
-        if (rateLimitRecoveryTime && providerPoolManager && pooluuid) {
-            logger.info(`[Provider Pool] Applying 429 cooldown for ${toProvider} (${pooluuid}) until ${rateLimitRecoveryTime.toISOString()}`);
-            providerPoolManager.markProviderUnhealthyWithRecoveryTime(toProvider, {
-                uuid: pooluuid
-            }, '429 Too Many Requests - short cooldown', rateLimitRecoveryTime);
-            credentialMarkedUnhealthy = true;
-        }
+        const cooldown = applyCredentialCooldown(error, CONFIG, providerPoolManager, toProvider, pooluuid, '[Unary]', model);
+        if (cooldown.credentialMarkedUnhealthy) credentialMarkedUnhealthy = true;
         
         // 如果底层未标记，且不跳过错误计数，则在此处标记
         if (!credentialMarkedUnhealthy && !skipErrorCount && providerPoolManager && pooluuid) {
@@ -1529,20 +1860,30 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         if (shouldSwitchCredential && !credentialMarkedUnhealthy) {
             credentialMarkedUnhealthy = true; // 触发下面的重试逻辑
         }
+
+        const exhaustedUuids = cooldown.quotaExhausted
+            ? [...new Set([...(retryContext?.exhaustedUuids || []), pooluuid].filter(Boolean))]
+            : [];
+        const quotaHasAlternate = !cooldown.quotaExhausted || await hasAlternateAfterQuotaExhaustion(providerPoolManager, CONFIG, model, toProvider, exhaustedUuids);
+        if (cooldown.quotaExhausted && !quotaHasAlternate) {
+            logger.info(`[Unary Retry] Quota exhausted for ${toProvider} (${pooluuid}) and no alternate credential exists. Returning immediately.`);
+        }
         
         // 凭证已被标记为不健康后，尝试切换到新凭证重试
         // 不再依赖状态码判断，只要凭证被标记不健康且可以重试，就尝试切换
-        if (credentialMarkedUnhealthy && currentRetry < maxRetries && providerPoolManager && CONFIG) {
-            // 增加10秒内的随机等待时间，避免所有请求同时切换凭证
-            const randomDelay = Math.floor(Math.random() * 10000); // 0-10000毫秒
+        if (!error.stopCredentialRetry && credentialMarkedUnhealthy && quotaHasAlternate && currentRetry < maxRetries && providerPoolManager && CONFIG) {
+            const randomDelay = cooldown.quotaExhausted ? 0 : Math.floor(Math.random() * 10000);
             logger.info(`[Unary Retry] Credential marked unhealthy. Waiting ${randomDelay}ms before retry ${currentRetry + 1}/${maxRetries} with different credential...`);
-            await new Promise(resolve => setTimeout(resolve, randomDelay));
+            if (randomDelay > 0) await new Promise(resolve => setTimeout(resolve, randomDelay));
             
             try {
                 // 动态导入以避免循环依赖
                 const { getApiServiceWithFallback } = await import('../services/service-manager.js');
                 // 使用 acquireSlot: true 以占用新凭证的并发插槽
-                const result = await getApiServiceWithFallback(CONFIG, model, { acquireSlot: true });
+                const result = await getApiServiceWithFallback(CONFIG, model, {
+                    acquireSlot: true,
+                    excludeUuids: exhaustedUuids
+                });
                 
                 if (result && result.service) {
                     logger.info(`[Unary Retry] Switched to new credential: ${result.uuid} (provider: ${result.actualProviderType})`);
@@ -1550,6 +1891,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                     // 使用新服务重试
                     const newRetryContext = {
                         ...retryContext,
+                        exhaustedUuids: cooldown.quotaExhausted ? exhaustedUuids : retryContext?.exhaustedUuids,
                         CONFIG,
                         currentRetry: currentRetry + 1,
                         maxRetries
@@ -1647,19 +1989,20 @@ export async function handleModelListRequest(req, res, service, endpointType, CO
                 return {
                     models: models.map(modelId => {
                         const customConfig = getCustomModelConfig(modelId, providerType);
+                        const modelSpec = getModelDefaultSpec(customConfig?.actualModel || modelId, providerType);
                         const modelResponse = {
                             name: `models/${modelId}`,
                             baseModelId: modelId,
                             version: 'v1',
                             displayName: modelId,
                             description: `Model ${modelId} provided by ${providerType}`,
+                            inputTokenLimit: customConfig?.contextLength || modelSpec.contextLength,
+                            outputTokenLimit: customConfig?.maxTokens || modelSpec.maxOutputTokens,
                             supportedGenerationMethods: ['generateContent', 'countTokens']
                         };
                         
-                        if (customConfig) {
-                            if (customConfig.contextLength) modelResponse.inputTokenLimit = customConfig.contextLength;
-                            if (customConfig.maxTokens) modelResponse.outputTokenLimit = customConfig.maxTokens;
-                            if (customConfig.description) modelResponse.description = customConfig.description;
+                        if (customConfig?.description) {
+                            modelResponse.description = customConfig.description;
                         }
                         
                         return modelResponse;
@@ -1829,8 +2172,20 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
     }
 
     // 1. Convert request body from client format to backend format, if necessary.
-    // 使用浅拷贝以避免直接变异 originalRequestBody，保持原始数据的纯净性以供后续钩子使用
-    let processedRequestBody = { ...originalRequestBody };
+    // 转换和系统提示词处理可能修改嵌套消息，保留独立的原始请求供监控使用。
+    let processedRequestBody = structuredClone(originalRequestBody);
+    const targetProtocol = getProtocolPrefix(toProvider);
+    const promptProtocol = targetProtocol === MODEL_PROTOCOL_PREFIX.FORWARD ? fromProvider : targetProtocol;
+    const replacementRules = CONFIG.SYSTEM_PROMPT_REPLACEMENTS;
+
+    // Remove old prompts before any converter can turn them into ordinary conversation text.
+    const overwritePrompt = CONFIG.SYSTEM_PROMPT_MODE === 'overwrite' &&
+        CONFIG.SYSTEM_PROMPT_FILE_PATH && CONFIG.SYSTEM_PROMPT_CONTENT != null;
+    if (overwritePrompt && fromProvider !== promptProtocol) {
+        clearRequestSystemPrompts(processedRequestBody, fromProvider);
+    } else if (targetProtocol === MODEL_PROTOCOL_PREFIX.GROK) {
+        replaceRequestSystemPrompts(processedRequestBody, fromProvider, replacementRules);
+    }
 
     // 将 _monitorRequestId 注入到 requestBody 中，以便在 service 内部访问
     if (CONFIG._monitorRequestId) {
@@ -1864,8 +2219,11 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
         processedRequestBody.endpoint = requestPath;
     }
 
-    // 3. Apply system prompt from file if configured.
-    processedRequestBody = await _applySystemPromptFromFile(CONFIG, processedRequestBody, toProvider);
+    // 3. Merge the optional file prompt, then apply replacement rules independently of the file.
+    processedRequestBody = await _applySystemPromptFromFile(CONFIG, processedRequestBody, promptProtocol);
+    if (targetProtocol !== MODEL_PROTOCOL_PREFIX.GROK) {
+        replaceRequestSystemPrompts(processedRequestBody, promptProtocol, replacementRules);
+    }
     await _manageSystemPrompt(processedRequestBody, toProvider);
 
     // 4. Log the incoming prompt (after potential conversion to the backend's format).
@@ -1956,6 +2314,7 @@ export function extractPromptText(requestBody, provider) {
 function _applyCustomModelParameters(requestBody, customConfig, provider) {
     const protocol = getProtocolPrefix(provider);
     const hasConfiguredValue = (value) => value !== undefined && value !== null;
+    const modelSpec = getModelDefaultSpec(customConfig.actualModel || requestBody.model, provider);
 
     // 参数映射表
     const mappings = {
@@ -1991,8 +2350,43 @@ function _applyCustomModelParameters(requestBody, customConfig, provider) {
         logger.debug(`[Custom Model] Applied nested parameter ${path}=${value}`);
     };
 
-    // 应用配置
+    // Claude 新模型可能禁用采样参数，Claude 4.5/4.6 则要求 temperature 与 top_p 互斥。
+    // 自定义值优先于客户端值：只配置其中一个时，移除冲突的另一个参数。
+    if (protocol === MODEL_PROTOCOL_PREFIX.CLAUDE) {
+        const hasCustomTemperature = hasConfiguredValue(customConfig.temperature);
+        const hasCustomTopP = hasConfiguredValue(customConfig.topP);
+
+        if (modelSpec.supportsTemperature === false) {
+            delete requestBody.temperature;
+        } else if (hasCustomTemperature) {
+            requestBody.temperature = customConfig.temperature;
+            logger.debug(`[Custom Model] Applied temperature=${customConfig.temperature} to Claude request`);
+        }
+
+        if (modelSpec.supportsTopP === false) {
+            delete requestBody.top_p;
+        } else if (hasCustomTopP && !(modelSpec.mutuallyExclusiveSampling && hasCustomTemperature)) {
+            requestBody.top_p = customConfig.topP;
+            logger.debug(`[Custom Model] Applied topP=${customConfig.topP} to Claude request`);
+        }
+
+        if (modelSpec.mutuallyExclusiveSampling) {
+            if (hasCustomTemperature) {
+                delete requestBody.top_p;
+            } else if (hasCustomTopP) {
+                delete requestBody.temperature;
+            } else if (requestBody.temperature !== undefined && requestBody.top_p !== undefined) {
+                delete requestBody.top_p;
+            }
+        }
+    }
+
+    // 应用其余配置。Claude 的采样参数已在上方按模型约束处理。
     Object.keys(mappings).forEach(key => {
+        if (protocol === MODEL_PROTOCOL_PREFIX.CLAUDE && (key === 'temperature' || key === 'topP')) {
+            return;
+        }
+
         const value = customConfig[key];
         const targetPath = mappings[key][protocol];
         
@@ -2417,7 +2811,7 @@ function createErrorResponse(error, fromProvider) {
                 error: {
                     message: errorMessage,
                     type: getErrorType(statusCode),
-                    code: getErrorType(statusCode)  // OpenAI 使用 code 字段作为核心判断
+                    code: error.responseFailureCode || getErrorType(statusCode)  // Preserve normalized upstream failure codes
                 }
             };
             
@@ -2427,7 +2821,7 @@ function createErrorResponse(error, fromProvider) {
                 error: {
                     type: getErrorType(statusCode),
                     message: errorMessage,
-                    code: getErrorType(statusCode)
+                    code: error.responseFailureCode || getErrorType(statusCode)
                 }
             };
             
@@ -2467,9 +2861,10 @@ function createErrorResponse(error, fromProvider) {
  * 创建符合 fromProvider 格式的流式错误响应
  * @param {Error} error - 错误对象
  * @param {string} fromProvider - 客户端期望的提供商格式
+ * @param {number} sequenceNumber - Responses API error event sequence after the sent frames.
  * @returns {string} 格式化的流式错误响应字符串
  */
-function createStreamErrorResponse(error, fromProvider) {
+function createStreamErrorResponse(error, fromProvider, sequenceNumber = 0) {
     const protocolPrefix = getProtocolPrefix(fromProvider);
     const rawStatusCode = error.status || error.code || 500;
     const statusCode = ensureValidStatusCode(rawStatusCode);
@@ -2502,7 +2897,7 @@ function createStreamErrorResponse(error, fromProvider) {
                 error: {
                     message: errorMessage,
                     type: getErrorType(statusCode),
-                    code: null
+                    code: error.responseFailureCode || null
                 }
             };
             return `data: ${JSON.stringify(openaiError)}\n\n`;
@@ -2510,14 +2905,11 @@ function createStreamErrorResponse(error, fromProvider) {
         case MODEL_PROTOCOL_PREFIX.OPENAI_RESPONSES:
             // OpenAI Responses API 流式错误格式（SSE event + data）
             const responsesError = {
-                id: `resp_${Date.now()}`,
-                object: "error",
-                created: Math.floor(Date.now() / 1000),
-                error: {
-                    type: getErrorType(statusCode),
-                    message: errorMessage,
-                    code: getErrorType(statusCode)
-                }
+                type: 'error',
+                sequence_number: sequenceNumber,
+                code: error.responseFailureCode || getErrorType(statusCode),
+                message: errorMessage,
+                param: null
             };
             return `event: error\ndata: ${JSON.stringify(responsesError)}\n\n`;
             
@@ -2551,7 +2943,7 @@ function createStreamErrorResponse(error, fromProvider) {
                 error: {
                     message: errorMessage,
                     type: getErrorType(statusCode),
-                    code: null
+                    code: error.responseFailureCode || null
                 }
             };
             return `data: ${JSON.stringify(defaultError)}\n\n`;

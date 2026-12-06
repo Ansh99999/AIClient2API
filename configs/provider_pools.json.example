@@ -33,6 +33,23 @@
       "lastErrorTime": null
     }
   ],
+  "apimart": [
+    {
+      "customName": "APIMart节点1",
+      "OPENAI_API_KEY": "sk-apimart-key1",
+      "OPENAI_BASE_URL": "https://api.apimart.ai/v1",
+      "checkModelName": null,
+      "checkHealth": false,
+      "notSupportedModels": [],
+      "uuid": "6f579c65-d3c5-41b1-9985-9f6e3d7bf390",
+      "isHealthy": true,
+      "isDisabled": false,
+      "lastUsed": null,
+      "usageCount": 0,
+      "errorCount": 0,
+      "lastErrorTime": null
+    }
+  ],
   "fenno": [
     {
       "customName": "Fenno节点1",
@@ -90,6 +107,22 @@
       "checkModelName": null,
       "checkHealth": false,
       "uuid": "e284628d-302f-456d-91f3-609538678968",
+      "isHealthy": true,
+      "isDisabled": false,
+      "lastUsed": null,
+      "usageCount": 0,
+      "errorCount": 0,
+      "lastErrorTime": null
+    }
+  ],
+  "openai-codex-oauth": [
+    {
+      "customName": "Codex OAuth节点1",
+      "CODEX_OAUTH_CREDS_FILE_PATH": "./configs/codex/codex-oauth-creds.json",
+      "CODEX_IMAGE_HELPER_MODEL": "gpt-5.6-sol",
+      "checkModelName": null,
+      "checkHealth": false,
+      "uuid": "d284628d-302f-456d-91f3-609538678967",
       "isHealthy": true,
       "isDisabled": false,
       "lastUsed": null,
