@@ -14,6 +14,11 @@ import {
 import { broadcastEvent } from '../ui-modules/event-broadcast.js';
 import { ENDPOINT_TYPE } from '../utils/common.js';
 
+const OBSOLETE_ANTIGRAVITY_HEALTH_CHECK_MODELS = new Set([
+    'gemini-2.5-computer-use',
+    'gemini-2.5-computer-use-preview-10-2025'
+]);
+
 function getCustomModelAliasesForProvider(config, providerType) {
     const customModels = Array.isArray(config?.customModels) ? config.customModels : [];
     return new Set(
@@ -817,6 +822,18 @@ export class ProviderPoolManager {
             
             pool.forEach((providerConfig) => {
                 try {
+                    if (
+                        this._getBaseProviderType(providerType) === MODEL_PROVIDER.ANTIGRAVITY &&
+                        OBSOLETE_ANTIGRAVITY_HEALTH_CHECK_MODELS.has(providerConfig.checkModelName)
+                    ) {
+                        const previousCheckModel = providerConfig.checkModelName;
+                        providerConfig.checkModelName = ProviderPoolManager.DEFAULT_HEALTH_CHECK_MODELS[MODEL_PROVIDER.ANTIGRAVITY];
+                        this._log(
+                            'info',
+                            `Replaced obsolete Antigravity health-check model '${previousCheckModel}' with '${providerConfig.checkModelName}' for ${this._getDisplayName(providerConfig)}.`
+                        );
+                    }
+
                     // 尝试从旧状态中恢复活跃请求计数和队列，避免重载配置时重置并发限制
                     const existing = oldStatus.find(p => p.uuid === providerConfig.uuid);
 

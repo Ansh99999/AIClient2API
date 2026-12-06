@@ -468,6 +468,23 @@ In the Web UI management interface, you can complete authorization configuration
 2. **Pro Member**: Antigravity is temporarily open to Pro members, you need to purchase a Pro membership first.
 3. **Organization Account**: Organization accounts require separate authorization, contact the administrator to obtain authorization.
 
+Antigravity health checks default to `gemini-3-flash`. Existing Antigravity nodes using
+`gemini-2.5-computer-use` or `gemini-2.5-computer-use-preview-10-2025` are migrated to
+that default when provider pools load; other custom checking models are preserved.
+
+The following optional settings in `configs/config.json` control Antigravity request
+timeouts, in milliseconds:
+
+| Setting | Default | Applies to |
+| --- | --- | --- |
+| `ANTIGRAVITY_METADATA_TIMEOUT_MS` | `15000` | Each project, model-list, account-info, or quota request |
+| `ANTIGRAVITY_REQUEST_TIMEOUT_MS` | `120000` | Each non-streaming generation request |
+| `ANTIGRAVITY_STREAM_FIRST_BYTE_TIMEOUT_MS` | `180000` | Connection setup through the first usable model frame; heartbeats do not reset this deadline |
+| `ANTIGRAVITY_STREAM_IDLE_TIMEOUT_MS` | `300000` | Time without incoming bytes during a stream |
+
+A timeout can try the next endpoint, but does not restart the same endpoint cycle.
+Once a stream has emitted output, a failure ends that attempt without replaying it.
+
 #### Kiro API Configuration
 1. **Environment Preparation**: [Download and install Kiro client](https://kiro.dev/pricing/)
 2. **Complete Authorization**: Log in to your account in the client to generate `kiro-auth-token.json` credential file

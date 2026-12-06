@@ -11,6 +11,12 @@ const mockPoolManager = {
 jest.mock('../src/services/service-manager.js', () => ({
     getProviderPoolManager: () => mockPoolManager
 }));
+jest.mock('../src/utils/proxy-utils.js', () => ({
+    configureTLSSidecar: requestOptions => requestOptions,
+    getProxyConfigForProvider: jest.fn(() => null),
+    getGoogleAuthProxyConfig: jest.fn(() => null),
+    isTLSSidecarEnabledForProvider: jest.fn(() => false)
+}));
 
 // tls-sidecar 在模块顶层使用 import.meta.url，babel-jest 下无法加载；这里用不到它
 jest.mock('../src/utils/tls-sidecar.js', () => ({ getTLSSidecar: () => null }));
@@ -40,7 +46,7 @@ function createService(loadResponse, extraCalls = {}) {
         ANTIGRAVITY_OAUTH_CREDS_FILE_PATH: '/nonexistent/creds.json'
     });
     service.authClient.credentials = { access_token: 'token' };
-    service.authClient.getTokenInfo = jest.fn(async () => ({ email: 'user@example.com' }));
+    service.authClient.transporter.request = jest.fn(async () => ({ data: { email: 'user@example.com' } }));
     service.fetchAvailableModels = jest.fn(async () => {});
     service.callApi = jest.fn(async (method) => {
         if (method === 'loadCodeAssist') return loadResponse;

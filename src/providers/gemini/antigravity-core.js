@@ -51,6 +51,8 @@ const ANTIGRAVITY_EMPTY_TEXT_PLACEHOLDER = '.';
 // 首字节与空闲分开计时：thinking 模型首字节可能较慢，但长时间无新数据即视为连接已死。
 const ANTIGRAVITY_STREAM_FIRST_BYTE_TIMEOUT_MS = 180000;
 const ANTIGRAVITY_STREAM_IDLE_TIMEOUT_MS = 300000;
+const ANTIGRAVITY_METADATA_TIMEOUT_MS = 15000;
+const ANTIGRAVITY_REQUEST_TIMEOUT_MS = 120000;
 
 // 上游偶尔以非 SSE 的 JSON 数组返回整个响应，需缓存原始行才能回退解析。
 // 超过该行数认为不是「一次性 JSON 响应」，放弃缓存以免长流吃内存。
@@ -708,7 +710,9 @@ function filterSSEUsageMetadata(line) {
         const hasFinishReason = data?.response?.candidates?.[0]?.finishReason ||
                                data?.candidates?.[0]?.finishReason;
         
-        if (!hasFinishReason) {
+        const usageOnly = !(data.response?.candidates?.length || data.candidates?.length) &&
+            (data.response?.usageMetadata || data.usageMetadata);
+        if (!hasFinishReason && !usageOnly) {
             // 移除 usageMetadata
             if (data.response) {
                 delete data.response.usageMetadata;
@@ -1101,6 +1105,41 @@ export class AntigravityApiService {
         return configureTLSSidecar(requestOptions, this.config, this.config.MODEL_PROVIDER || MODEL_PROVIDER.ANTIGRAVITY);
     }
 
+    async _withTimeout(operation, timeoutMs, label) {
+        if (!(timeoutMs > 0)) return operation();
+        const controller = new AbortController();
+        let timer;
+        const timeout = new Promise((_, reject) => {
+            timer = setTimeout(() => {
+                const error = new Error(`[Antigravity] ${label} timeout after ${timeoutMs}ms.`);
+                error.code = 'ETIMEDOUT';
+                reject(error);
+                controller.abort(error);
+            }, timeoutMs);
+        });
+        try {
+            // OAuth preflight can refresh credentials before Gaxios applies its transport timeout.
+            return await Promise.race([operation(controller.signal), timeout]);
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    async _requestJson(requestOptions, { timeoutMs, authenticate = true } = {}) {
+        const deadline = timeoutMs ?? this.config.ANTIGRAVITY_METADATA_TIMEOUT_MS
+            ?? ANTIGRAVITY_METADATA_TIMEOUT_MS;
+        // Keep endpoint fallback/retries in this service; transport retries multiply the wait.
+        requestOptions.timeout = deadline;
+        requestOptions.retry = false;
+        this._applySidecar(requestOptions);
+        return this._withTimeout(signal => {
+            if (signal) requestOptions.signal = signal;
+            return authenticate
+                ? this.authClient.request(requestOptions)
+                : this.authClient.transporter.request(requestOptions);
+        }, deadline, 'API request');
+    }
+
     /**
      * 获取 Base URL 降级顺序
      * @param {Object} config - 配置对象
@@ -1310,10 +1349,23 @@ export class AntigravityApiService {
                     logger.info(`[Antigravity] Extracted account email: ${this.accountEmail}`);
                 }
             } else{
-                const res = await this.authClient.getTokenInfo(this.authClient.credentials.access_token);
-                if(res?.email){
-                    this.accountEmail = res.email;
-                    logger.info(`[Antigravity] Extracted account email from token info: ${this.accountEmail}`);
+                try {
+                    const res = await this._requestJson({
+                        url: this.authClient.endpoints.tokenInfoUrl,
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+                            Authorization: `Bearer ${this.authClient.credentials.access_token}`
+                        },
+                        responseType: 'json'
+                    }, { authenticate: false });
+                    if (res.data?.email) {
+                        this.accountEmail = res.data.email;
+                        logger.info(`[Antigravity] Extracted account email from token info: ${this.accountEmail}`);
+                    }
+                } catch (error) {
+                    // Account naming is optional and must not prevent generation with a valid project.
+                    logger.warn(`[Antigravity] Unable to fetch account email: ${error.message}`);
                 }
             }
 
@@ -1425,7 +1477,7 @@ export class AntigravityApiService {
                     body: JSON.stringify(this.projectId ? { project: this.projectId } : {})
                 };
 
-                const res = await this.authClient.request(requestOptions);
+                const res = await this._requestJson(requestOptions);
                 // logger.info(`[Antigravity] Raw response from ${baseURL}:`, Object.keys(res.data.models));
                 if (res.data && res.data.models) {
                     const models = Object.keys(res.data.models);
@@ -1496,8 +1548,8 @@ export class AntigravityApiService {
     }
 
     async callApi(method, body, isRetry = false, retryCount = 0, baseURLIndex = 0) {
-        const maxRetries = this.config.REQUEST_MAX_RETRIES || 3;
-        const baseDelay = this.config.REQUEST_BASE_DELAY || 1000;
+        const maxRetries = this.config.REQUEST_MAX_RETRIES ?? 3;
+        const baseDelay = this.config.REQUEST_BASE_DELAY ?? 1000;
 
         if (baseURLIndex >= this.baseURLs.length) {
             throw new Error('All Antigravity base URLs failed');
@@ -1517,8 +1569,11 @@ export class AntigravityApiService {
                 body: JSON.stringify(body)
             };
 
-            this._applySidecar(requestOptions);
-            const res = await this.authClient.request(requestOptions);
+            const res = await this._requestJson(requestOptions, {
+                timeoutMs: method === 'generateContent'
+                    ? (this.config.ANTIGRAVITY_REQUEST_TIMEOUT_MS ?? ANTIGRAVITY_REQUEST_TIMEOUT_MS)
+                    : undefined
+            });
             return res.data;
         } catch (error) {
             const status = error.response?.status;
@@ -1574,7 +1629,7 @@ export class AntigravityApiService {
                     const errorIdentifier = errorCode || errorMessage.substring(0, 50);
                     logger.info(`[Antigravity API] Network error (${errorIdentifier}) on ${baseURL}. Trying next base URL...`);
                     return this.callApi(method, body, isRetry, retryCount, baseURLIndex + 1);
-                } else if (retryCount < maxRetries) {
+                } else if (errorCode !== 'ETIMEDOUT' && retryCount < maxRetries) {
                     const delay = baseDelay * Math.pow(2, retryCount);
                     const errorIdentifier = errorCode || errorMessage.substring(0, 50);
                     logger.info(`[Antigravity API] Network error (${errorIdentifier}). Retrying in ${delay}ms... (attempt ${retryCount + 1}/${maxRetries})`);
@@ -1596,8 +1651,8 @@ export class AntigravityApiService {
     }
 
     async * streamApi(method, body, isRetry = false, retryCount = 0, baseURLIndex = 0) {
-        const maxRetries = this.config.REQUEST_MAX_RETRIES || 3;
-        const baseDelay = this.config.REQUEST_BASE_DELAY || 1000;
+        const maxRetries = this.config.REQUEST_MAX_RETRIES ?? 3;
+        const baseDelay = this.config.REQUEST_BASE_DELAY ?? 1000;
 
         if (baseURLIndex >= this.baseURLs.length) {
             throw new Error('All Antigravity base URLs failed');
@@ -1608,9 +1663,9 @@ export class AntigravityApiService {
 
         try {
             const requestOptions = {
-                url: `${baseURL}/${ANTIGRAVITY_API_VERSION}:${method}`,
+                // Serialize before sidecar wrapping so X-Target-Url includes the SSE query.
+                url: `${baseURL}/${ANTIGRAVITY_API_VERSION}:${method}?alt=sse`,
                 method: 'POST',
-                params: { alt: 'sse' },
                 headers: {
                     'Content-Type': 'application/json',
                     'Accept': 'text/event-stream',
@@ -1620,6 +1675,7 @@ export class AntigravityApiService {
                 // 阻止 gaxios 在非 2xx 时自行消耗流并抛异常，
                 // 由下方 res.status !== 200 统一处理，保证流仍可读取
                 validateStatus: () => true,
+                retry: false,
                 body: JSON.stringify(body)
             };
 
@@ -1632,30 +1688,11 @@ export class AntigravityApiService {
 
             const firstByteTimeoutMs = this.config.ANTIGRAVITY_STREAM_FIRST_BYTE_TIMEOUT_MS
                 ?? ANTIGRAVITY_STREAM_FIRST_BYTE_TIMEOUT_MS;
-            let firstByteTimer = null;
-            let firstByteTimedOut = false;
-            if (firstByteTimeoutMs > 0) {
-                const firstByteController = new AbortController();
-                requestOptions.signal = firstByteController.signal;
-                firstByteTimer = setTimeout(() => {
-                    firstByteTimedOut = true;
-                    firstByteController.abort();
-                }, firstByteTimeoutMs);
-            }
-
-            let res;
-            try {
-                res = await this.authClient.request(requestOptions);
-            } catch (error) {
-                if (firstByteTimedOut) {
-                    const timeoutError = new Error(`[Antigravity] Stream first byte timeout after ${firstByteTimeoutMs}ms.`);
-                    timeoutError.code = 'ETIMEDOUT';
-                    throw timeoutError;
-                }
-                throw error;
-            } finally {
-                if (firstByteTimer) clearTimeout(firstByteTimer);
-            }
+            const startedAt = Date.now();
+            const res = await this._withTimeout(signal => {
+                if (signal) requestOptions.signal = signal;
+                return this.authClient.request(requestOptions);
+            }, firstByteTimeoutMs, 'Stream first byte');
 
             if (res.status !== 200) {
                 let errorBody = '';
@@ -1671,7 +1708,10 @@ export class AntigravityApiService {
                 throw upstreamError;
             }
 
-            for await (const chunk of this.parseSSEStream(res.data)) {
+            const firstResponseTimeoutMs = firstByteTimeoutMs > 0
+                ? Math.max(1, firstByteTimeoutMs - (Date.now() - startedAt))
+                : firstByteTimeoutMs;
+            for await (const chunk of this.parseSSEStream(res.data, { firstResponseTimeoutMs })) {
                 hasYielded = true;
                 yield chunk;
             }
@@ -1740,7 +1780,7 @@ export class AntigravityApiService {
                     logger.info(`[Antigravity API] Network error (${errorIdentifier}) on ${baseURL} during stream. Trying next base URL...`);
                     yield* this.streamApi(method, body, isRetry, retryCount, baseURLIndex + 1);
                     return;
-                } else if (retryCount < maxRetries) {
+                } else if (errorCode !== 'ETIMEDOUT' && retryCount < maxRetries) {
                     const delay = baseDelay * Math.pow(2, retryCount);
                     const errorIdentifier = errorCode || errorMessage.substring(0, 50);
                     logger.info(`[Antigravity API] Network error (${errorIdentifier}) during stream. Retrying in ${delay}ms... (attempt ${retryCount + 1}/${maxRetries})`);
@@ -1816,7 +1856,10 @@ export class AntigravityApiService {
         return Buffer.concat(chunks).toString('utf8') + (truncated ? '\n[error body truncated]' : '');
     }
 
-    async * parseSSEStream(stream) {
+    async * parseSSEStream(stream, {
+        firstResponseTimeoutMs = this.config.ANTIGRAVITY_STREAM_FIRST_BYTE_TIMEOUT_MS
+            ?? ANTIGRAVITY_STREAM_FIRST_BYTE_TIMEOUT_MS
+    } = {}) {
         const rl = readline.createInterface({
             input: stream,
             crlfDelay: Infinity
@@ -1829,6 +1872,14 @@ export class AntigravityApiService {
             ?? ANTIGRAVITY_STREAM_IDLE_TIMEOUT_MS;
         let idleTimer = null;
         let idleTimedOut = false;
+
+        // Heartbeats keep the socket alive but do not constitute a model response.
+        let firstResponseTimer = null;
+        let firstResponseTimedOut = false;
+        const clearFirstResponseTimer = () => {
+            if (firstResponseTimer) clearTimeout(firstResponseTimer);
+            firstResponseTimer = null;
+        };
 
         const clearIdleTimer = () => {
             if (idleTimer) {
@@ -1875,8 +1926,45 @@ export class AntigravityApiService {
             }
             rawLines.push(line);
         };
+        const parseFrame = (text) => {
+            let frame;
+            try {
+                frame = JSON.parse(text);
+            } catch (_) {
+                return null;
+            }
+            const upstreamError = frame?.error || frame?.response?.error;
+            if (upstreamError) {
+                const error = new Error(`[Antigravity] ${upstreamError.message || 'Upstream stream error'}`);
+                const status = Number(upstreamError.code);
+                error.response = {
+                    status: status >= 400 && status < 600 ? status : 502,
+                    data: upstreamError
+                };
+                throw error;
+            }
+            const response = frame?.response || frame;
+            const hasModelOutput = response?.candidates?.some(candidate =>
+                candidate.content?.parts?.length || candidate.finishReason
+            );
+            if (hasModelOutput || response?.promptFeedback) {
+                clearFirstResponseTimer();
+                return frame.response ? frame : { response: frame };
+            }
+            // Preserve a separate final usage frame, but never let metadata alone count as a reply.
+            if (yieldCount > 0 && response?.usageMetadata) {
+                return frame.response ? frame : { response: frame };
+            }
+            return null;
+        };
         try {
             armIdleTimer();
+            if (firstResponseTimeoutMs > 0) {
+                firstResponseTimer = setTimeout(() => {
+                    firstResponseTimedOut = true;
+                    stream.destroy(new Error('Antigravity first response timeout'));
+                }, firstResponseTimeoutMs);
+            }
             for await (let line of rl) {
                 // 非 Node stream 无法监听原始 data 事件时，退回按行续期。
                 if (!canObserveRawData) armIdleTimer();
@@ -1884,18 +1972,19 @@ export class AntigravityApiService {
                 const trimmedLine = line.trim();
                 // 只在尚未产出任何 chunk 时留存原始文本：正常 SSE 流不会为此占用内存
                 if (yieldCount === 0 && trimmedLine) collectRaw(trimmedLine);
-                if (trimmedLine.startsWith('data: ')) {
+                if (trimmedLine.startsWith('data:')) {
                     // 过滤 usageMetadata（仅在最终块中保留）
-                    const processedLine = filterSSEUsageMetadata(trimmedLine);
+                    const processedLine = filterSSEUsageMetadata('data: ' + trimmedLine.slice(5).replace(/^ /, ''));
                     buffer.push(processedLine.slice(6));
                 } else if (trimmedLine === '' && buffer.length > 0) {
-                    try {
-                        yield JSON.parse(buffer.join('\n'));
-                        yieldCount++;
-                    } catch (e) {
-                        logger.error('[Antigravity Stream] Failed to parse JSON chunk:', buffer.join('\n'), 'Error:', e.message);
-                    }
+                    const frameText = buffer.join('\n');
                     buffer = [];
+                    if (frameText.trim() === '[DONE]') break;
+                    const frame = parseFrame(frameText);
+                    if (frame) {
+                        yieldCount++;
+                        yield frame;
+                    }
                 } else if (trimmedLine && !trimmedLine.startsWith(':') && !sseFields.test(trimmedLine) && buffer.length > 0) {
                     // 处理不带 SSE 字段前缀且不是注释的后续行（可能是由于换行符导致的分割）
                     buffer.push(trimmedLine);
@@ -1905,6 +1994,11 @@ export class AntigravityApiService {
                 }
             }
         } catch (error) {
+            if (firstResponseTimedOut) {
+                const timeoutError = new Error(`[Antigravity] No usable response within ${firstResponseTimeoutMs}ms.`);
+                timeoutError.code = 'ETIMEDOUT';
+                throw timeoutError;
+            }
             // 看门狗 destroy(stream) 会让 readline 迭代抛出该 destroy 错误。
             // 归一化成带 ETIMEDOUT 的超时错误，便于上层按可重试网络错误处理。
             if (idleTimedOut) {
@@ -1914,27 +2008,35 @@ export class AntigravityApiService {
             }
             throw error;
         } finally {
+            clearFirstResponseTimer();
             clearIdleTimer();
             if (canObserveRawData) {
                 if (typeof stream.off === 'function') stream.off('data', onStreamData);
                 else if (typeof stream.removeListener === 'function') stream.removeListener('data', onStreamData);
             }
             rl.close();
+            // [DONE], consumer cancellation and parse errors must release the upstream connection.
+            if (typeof stream.destroy === 'function' && !stream.destroyed) stream.destroy();
         }
 
         // 流已正常结束但看门狗已触发（极少数竞态）：同样按超时处理，不把截断的流当成正常结束
-        if (idleTimedOut) {
+        if (firstResponseTimedOut || idleTimedOut) {
+            if (firstResponseTimedOut) {
+                const timeoutError = new Error(`[Antigravity] No usable response within ${firstResponseTimeoutMs}ms.`);
+                timeoutError.code = 'ETIMEDOUT';
+                throw timeoutError;
+            }
             const idleError = new Error(`[Antigravity] Stream idle timeout after ${idleTimeoutMs}ms without data.`);
             idleError.code = 'ETIMEDOUT';
             throw idleError;
         }
 
         if (buffer.length > 0) {
-            try {
-                yield JSON.parse(buffer.join('\n'));
+            const frameText = buffer.join('\n');
+            const frame = frameText.trim() === '[DONE]' ? null : parseFrame(frameText);
+            if (frame) {
                 yieldCount++;
-            } catch (e) {
-                logger.error('[Antigravity Stream] Failed to parse final JSON chunk:', buffer.join('\n'), 'Error:', e.message);
+                yield frame;
             }
         }
 
@@ -1951,9 +2053,10 @@ export class AntigravityApiService {
             if (parsed !== null && typeof parsed === 'object') {
                 const items = Array.isArray(parsed) ? parsed : [parsed];
                 for (const item of items) {
-                    if (item && typeof item === 'object') {
-                        yield item;
+                    const frame = parseFrame(JSON.stringify(item));
+                    if (frame) {
                         yieldCount++;
+                        yield frame;
                     }
                 }
                 if (yieldCount > 0) {
@@ -1970,6 +2073,10 @@ export class AntigravityApiService {
                 + (rawTooLarge ? ' Raw body too large to buffer.' : '')
                 + (droppedLines.length ? ` Raw: ${JSON.stringify(droppedLines)}` : ' Body was empty.')
             );
+            const error = new Error('[Antigravity] Upstream returned HTTP 200 without a usable model response.');
+            error.code = 'ANTIGRAVITY_EMPTY_RESPONSE';
+            error.response = { status: 502 };
+            throw error;
         }
     }
 
@@ -2121,8 +2228,7 @@ export class AntigravityApiService {
                     body: JSON.stringify({ project: this.projectId })
                 };
 
-                this._applySidecar(requestOptions);
-                const res = await this.authClient.request(requestOptions);
+                const res = await this._requestJson(requestOptions);
                 if (res.data) {
                     return {
                         ...res.data,
@@ -2157,8 +2263,7 @@ export class AntigravityApiService {
                     body: JSON.stringify({ project: this.projectId })
                 };
 
-                this._applySidecar(requestOptions);
-                const res = await this.authClient.request(requestOptions);
+                const res = await this._requestJson(requestOptions);
                 if (Array.isArray(res.data?.groups)) {
                     return res.data;
                 }
